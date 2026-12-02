@@ -16,12 +16,19 @@ a worker takes at most `slots` calls at a time, the rest wait in the WADAS queue
 """
 
 import itertools
+import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 ROLES = ("DETECTION", "CLASSIFICATION")
 POLICIES = ("round_robin", "least_loaded", "cost")
+# Where the cost policy takes the wait of a worker from: "static" counts the work it has in
+# flight (registry) at the seconds per item of the profile; "live" estimates it from the
+# utilisation of the device read from the node exporters, a second or so old.
+STATES = ("static", "live")
+MAX_UTILISATION = 0.95
 # (time weight, energy weight) of the cost policy, by use case (fixed before start-up)
 WEIGHTS = {"ACTUATOR": (1.0, 0.0), "CRITICAL": (1.0, 1.0), "MONITORING": (0.3, 1.0)}
 
@@ -62,6 +69,93 @@ def workers_from_profile(profile, roles=ROLES, exclude=()):
     return workers
 
 
+# Utilisation exporters of the nodes (see wadas/ai/gpu_exporter.py and npu_exporter.py):
+# device -> (port, metric), a percentage 0-100.
+EXPORTERS = {"NPU": (8000, "npu_utilization"), "GPU": (8002, "gpu_utilization")}
+_METRIC_LINE = re.compile(r"^([A-Za-z0-9_]+)\{[^}]*\}\s+([0-9.eE+-]+)", re.M)
+
+
+def parse_metric(text, name):
+    """The value of metric `name` in a Prometheus text, or None."""
+    for metric, value in _METRIC_LINE.findall(text):
+        if metric == name:
+            return float(value)
+    return None
+
+
+def fetch_utilisation(ip, device, timeout=1.0):
+    """Utilisation 0-1 of a device of the node at `ip`, or None if it cannot be read."""
+    import requests
+
+    port, name = EXPORTERS[device]
+    try:
+        response = requests.get(f"http://{ip}:{port}/metrics", timeout=timeout)
+        response.raise_for_status()
+    except requests.RequestException:
+        return None
+    value = parse_metric(response.text, name)
+    return None if value is None else min(max(value / 100.0, 0.0), 1.0)
+
+
+class LiveMetrics:
+    """Utilisation of every device, read from the node exporters by a background thread every
+    `period` seconds, so that a scheduling decision never waits for the network.
+
+    `devices` is {"host:DEVICE": ip}. `fetch(ip, device)` returns the utilisation 0-1 or None
+    (a device that cannot be read keeps its last value and counts as a failure)."""
+
+    def __init__(self, devices, period=1.0, fetch=fetch_utilisation, clock=time.monotonic):
+        self.devices = dict(devices)
+        self.period = period
+        self.fetch = fetch
+        self.clock = clock
+        self.values = {}  # device key -> (utilisation, time of the reading)
+        self.polls = 0
+        self.failures = 0
+        self._stop = threading.Event()
+        self._thread = None
+        self._pool = ThreadPoolExecutor(max_workers=max(1, len(self.devices)))
+
+    def poll_once(self):
+        """Read every device once, in parallel."""
+        keys = list(self.devices)
+        readings = list(
+            self._pool.map(lambda k: self.fetch(self.devices[k], k.rpartition(":")[2]), keys)
+        )
+        now = self.clock()
+        for key, value in zip(keys, readings):
+            self.polls += 1
+            if value is None:
+                self.failures += 1
+            else:
+                self.values[key] = (value, now)
+
+    def utilisation(self, device_key):
+        """The last utilisation read for the device (0 until the first reading)."""
+        return self.values.get(device_key, (0.0, None))[0]
+
+    def age(self, device_key):
+        """Seconds since the last reading of the device, or None if never read."""
+        stamp = self.values.get(device_key, (0.0, None))[1]
+        return None if stamp is None else self.clock() - stamp
+
+    def start(self):
+        self.poll_once()  # the first decisions already see the devices
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        while not self._stop.wait(self.period):
+            self.poll_once()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+        self._pool.shutdown(wait=False)
+
+
 class Registry:
     """Calls in flight per worker and seconds of work in flight per device, under one lock.
 
@@ -69,11 +163,20 @@ class Registry:
     and returns it; `release` frees it. The work in flight of a device sums all its workers: a
     GPU running detection and classification is one device."""
 
-    def __init__(self, workers, policy, slots=2, weights=(1.0, 1.0), clock=time.monotonic):
+    def __init__(
+        self, workers, policy, slots=2, weights=(1.0, 1.0), clock=time.monotonic,
+        state="static", live=None,
+    ):  # fmt: skip
         if policy not in POLICIES:
             raise ValueError(f"policy must be one of {POLICIES}, got {policy!r}")
+        if state not in STATES:
+            raise ValueError(f"state must be one of {STATES}, got {state!r}")
+        if state == "live" and (policy != "cost" or live is None):
+            raise ValueError("state 'live' needs the cost policy and a LiveMetrics")
         self.workers = workers
         self.policy = policy
+        self.state = state
+        self.live = live
         self.slots = slots
         self.weights = weights
         self.clock = clock
@@ -94,10 +197,22 @@ class Registry:
     def candidates(self, role):
         return [w for w in self.workers if w.role == role and w.in_flight < self.slots]
 
+    def wait(self, worker, n_items):
+        """Expected seconds until n_items are done on this worker.
+
+        static: the seconds of work in flight on its device (what this dispatcher sent and has
+        not got back) plus the items. live: the items, slowed down by how busy the device is
+        right now: s / (1 - u), as a queue gets longer when its server is busier."""
+        own = n_items * worker.seconds_per_item
+        if self.state == "live":
+            busy = min(self.live.utilisation(worker.device_key), MAX_UTILISATION)
+            return own / (1.0 - busy)
+        return self.work_s[worker.device_key] + own
+
     def cost(self, worker, n_items):
         """Expected completion time and energy of n_items on this worker, weighted."""
         t_ref, j_ref = self.refs[worker.role]
-        wait = self.work_s[worker.device_key] + n_items * worker.seconds_per_item
+        wait = self.wait(worker, n_items)
         energy = n_items * worker.joules_per_item
         w_time, w_energy = self.weights
         return w_time * wait / t_ref + w_energy * energy / j_ref

@@ -103,6 +103,9 @@ def by_cameras(steps, key):
 def placement_text(placement):
     if not placement:
         return "-"
+    if "dispatcher" in placement:
+        state = f" ({placement['state']})" if placement.get("state") else ""
+        return f"dispatcher {placement['dispatcher']}{state}, {len(placement['workers'])} workers"
     return (f"det {placement['det_node']}:{placement['det_device']}, "
             f"cls {placement['cls_node']}:{placement['cls_device']}")  # fmt: skip
 

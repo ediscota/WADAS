@@ -226,3 +226,92 @@ def test_an_error_is_recorded_and_the_others_go_on():
     arrivals = [(now, "c", "photo", "bad.jpg"), (now + 0.01, "c", "photo", "ok.jpg")]
     records, _ = run_dispatched(arrivals, process, now + 5, max_parallel=2)
     assert [r["status"] for r in records] == ["error", "ok"]
+
+
+# --- live state: the wait comes from the utilisation of the devices ---
+
+from dispatcher import LiveMetrics, parse_metric  # noqa: E402
+
+
+def live_registry(utilisation, weights=WEIGHTS["ACTUATOR"], slots=10):
+    """A cost registry whose devices have the given utilisation (0-1), by "host:DEVICE"."""
+    devices = {"wadas1:NPU": "10.0.0.1", "wadas1:GPU": "10.0.0.1", "wadas3:GPU": "10.0.0.3"}
+    live = LiveMetrics(devices, fetch=lambda ip, device: utilisation.get(f"{ip}:{device}", 0.0))
+    live.devices = {k: k for k in devices}  # the fake fetch reads the key back
+    live.fetch = lambda key, device: utilisation.get(key, 0.0)
+    live.poll_once()
+    return Registry(workers_from_profile(PROFILE), "cost", slots, weights, state="live", live=live)
+
+
+def test_the_utilisation_of_a_metric_is_read_from_a_prometheus_text():
+    text = '# HELP x\nnpu_utilization{empty=""} 42.5\ngpu_utilization{empty=""} 7\n'
+    assert parse_metric(text, "npu_utilization") == 42.5
+    assert parse_metric(text, "gpu_utilization") == 7.0
+    assert parse_metric(text, "absent") is None
+
+
+def test_live_metrics_keep_the_last_reading_of_a_device_that_cannot_be_read():
+    readings = iter([0.4, None, 0.7])
+    live = LiveMetrics({"wadas1:NPU": "ip"}, fetch=lambda ip, device: next(readings))
+    live.poll_once()
+    live.poll_once()  # unreadable: the previous value stays
+    assert live.utilisation("wadas1:NPU") == 0.4
+    assert (live.polls, live.failures) == (2, 1)
+    live.poll_once()
+    assert live.utilisation("wadas1:NPU") == 0.7
+
+
+def test_an_unread_device_counts_as_idle():
+    live = LiveMetrics({"wadas1:NPU": "ip"}, fetch=lambda ip, device: None)
+    assert live.utilisation("wadas1:NPU") == 0.0
+    assert live.age("wadas1:NPU") is None
+
+
+def test_the_background_thread_keeps_reading_until_stopped():
+    live = LiveMetrics({"wadas1:NPU": "ip"}, period=0.01, fetch=lambda ip, device: 0.5)
+    live.start()
+    time.sleep(0.15)
+    live.stop()
+    assert live.polls >= 3 and live.utilisation("wadas1:NPU") == 0.5
+
+
+def test_a_busy_device_has_a_longer_wait_in_the_live_state():
+    r = live_registry({"wadas1:NPU": 0.5})
+    npu = next(w for w in r.workers if w.name == "wadas1:NPU:DETECTION")
+    uhd = next(w for w in r.workers if w.name == "wadas3:GPU:DETECTION")
+    assert r.wait(npu, 1) == pytest.approx(0.06 / 0.5)  # half busy: twice as slow
+    assert r.wait(uhd, 1) == pytest.approx(0.13)  # idle: its own time
+
+
+def test_the_live_state_moves_work_off_a_busy_device_and_ignores_the_work_in_flight():
+    busy = live_registry({"wadas1:NPU": 0.9})
+    assert busy.acquire("DETECTION").name != "wadas1:NPU:DETECTION"
+    idle = live_registry({})
+    taken = [idle.acquire("DETECTION").name for _ in range(3)]
+    assert taken == ["wadas1:NPU:DETECTION"] * 3  # in flight is not counted: only utilisation
+
+
+def test_utilisation_is_capped_so_that_the_wait_stays_finite():
+    r = live_registry({"wadas1:NPU": 1.0})
+    npu = next(w for w in r.workers if w.name == "wadas1:NPU:DETECTION")
+    assert r.wait(npu, 1) == pytest.approx(0.06 / 0.05)
+
+
+def test_the_static_state_is_the_default_and_counts_the_work_in_flight():
+    r = registry()
+    assert r.state == "static"
+    npu = next(w for w in r.workers if w.name == "wadas1:NPU:DETECTION")
+    before = r.wait(npu, 1)
+    r.acquire("DETECTION")
+    assert r.wait(npu, 1) > before
+
+
+def test_the_live_state_needs_the_cost_policy_and_a_source():
+    live = LiveMetrics({"wadas1:NPU": "ip"}, fetch=lambda ip, device: 0.0)
+    workers = workers_from_profile(PROFILE)
+    with pytest.raises(ValueError):
+        Registry(workers, "cost", state="live")
+    with pytest.raises(ValueError):
+        Registry(workers, "round_robin", state="live", live=live)
+    with pytest.raises(ValueError):
+        Registry(workers, "cost", state="fresh")

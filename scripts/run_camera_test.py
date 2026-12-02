@@ -114,6 +114,9 @@ STEP_FIELDS = [
     "power_active_w",
     "energy_by_node_j",
     "dispatcher",
+    "state",
+    "live_polls",
+    "live_failures",
     "worker_stats",
 ]
 
@@ -166,6 +169,16 @@ def parse_args(argv=None):
         "--dispatcher",
         choices=("round_robin", "least_loaded", "cost"),
         help="Use the dispatcher prototype with this policy instead of the single pipeline",
+    )
+    parser.add_argument(
+        "--state",
+        choices=("static", "live"),
+        default="static",
+        help="Where the cost policy takes the wait from: the work in flight (static, default) "
+        "or the utilisation of the devices read from the exporters (live)",
+    )
+    parser.add_argument(
+        "--live-period", type=float, default=1.0, help="Seconds between readings of the exporters"
     )
     parser.add_argument("--slots", type=int, default=2, help="Calls in flight per worker")
     parser.add_argument(
@@ -378,7 +391,7 @@ def make_dispatched_model(args, photos):
     from PIL import Image
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-    from dispatcher import WEIGHTS, DispatchedPipeline, Registry, workers_from_profile
+    from dispatcher import WEIGHTS, DispatchedPipeline, LiveMetrics, Registry, workers_from_profile
     from wadas.ai.models import Classifier, OVMegaDetectorV5
     from wadas.ai.pipeline import NAME_TO_DETECTOR, DetectionPipeline
     from wadas.domain.ai_model import AiModel
@@ -442,7 +455,13 @@ def make_dispatched_model(args, photos):
     for w in [w for w in workers if w.role == "CLASSIFICATION"]:
         bind(w).classify(detections[0], detections[1], AiModel.classification_threshold)
 
-    registry = Registry(workers, args.dispatcher, args.slots, WEIGHTS[args.use_case])
+    live = None
+    if args.state == "live":
+        ips = {n["NodeManagerHostname"]: n["NodeManagerAddress"] for n in ray.nodes() if n["Alive"]}
+        live = LiveMetrics({w.device_key: ips[w.host] for w in workers}, args.live_period).start()
+    registry = Registry(
+        workers, args.dispatcher, args.slots, WEIGHTS[args.use_case], state=args.state, live=live
+    )
     dispatched = DispatchedPipeline(registry, bind, animal_idx, template.filter_animal_detections)
     ai_model = object.__new__(AiModel)  # no __init__: it would place a single pipeline
     ai_model.detection_pipeline = dispatched
@@ -584,7 +603,10 @@ def run_step(args, index, step, process, photos, videos, durations, node_ips, id
     )
     summary.update(step=index, photo_cameras=n_photo, video_cameras=n_video)
     if registry is not None:
-        summary.update(dispatcher=registry.policy, worker_stats=json.dumps(registry.stats()))
+        summary.update(dispatcher=registry.policy, state=registry.state,
+                       worker_stats=json.dumps(registry.stats()))  # fmt: skip
+        if registry.live is not None:
+            summary.update(live_polls=registry.live.polls, live_failures=registry.live.failures)
     if energy_thread:
         energy_thread.join()
         per_node, joules = energy_between(readings.get("before"), readings.get("after"))
@@ -656,7 +678,7 @@ def main(argv=None):
     if args.dispatcher:
         print(f"Creating the warm workers ({args.dispatcher})...", flush=True)
         ai_model, dispatched, registry = make_dispatched_model(args, photos)
-        placement = {"dispatcher": args.dispatcher, "slots": args.slots,
+        placement = {"dispatcher": args.dispatcher, "state": args.state, "slots": args.slots,
                      "workers": [w.name for w in registry.workers],
                      "t_init_s": time.perf_counter() - t0}  # fmt: skip
         process = make_processor(ai_model, dispatched)
@@ -723,6 +745,8 @@ def main(argv=None):
         traceback.print_exc()
         raise
     finally:
+        if registry is not None and registry.live is not None:
+            registry.live.stop()
         clean_outputs(work_dir)
         if ray.is_initialized():
             ray.shutdown()
