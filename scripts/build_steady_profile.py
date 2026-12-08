@@ -99,6 +99,18 @@ def build_profile(runs):
     return profile
 
 
+def to_energy_profile(profile):
+    """The steady-state profile in the format of the three original schedulers
+    (energy_profile_mdv6b_dfv14.json): joules per item of every device and role, and the seconds
+    per item in a "latency" section. The original schedulers get the same figures as the unified
+    one, so that a comparison between them is not a comparison between two profiles."""
+    energy = {key: {role: m["J"] for role, m in roles.items()} for key, roles in profile.items()}
+    energy["latency"] = {
+        key: {role: m["s"] for role, m in roles.items()} for key, roles in profile.items()
+    }
+    return energy
+
+
 def print_profile(profile):
     print(f"{'device':16s} {'role':15s} {'s/item':>7s} {'J/item':>7s} {'items':>6s} {'busy':>5s} "
           f"{'fps':>4s}  note")  # fmt: skip
@@ -117,12 +129,20 @@ def main(argv=None):
     )
     parser.add_argument("runs", nargs="+", type=Path, help="pinned run_stress.py result directories")
     parser.add_argument("--out", type=Path, help="Write the profile as JSON here")
+    parser.add_argument(
+        "--energy-profile-out",
+        type=Path,
+        help="Write the same figures in the format of the original schedulers here",
+    )
     args = parser.parse_args(argv)
     profile = build_profile([read_run(run) for run in args.runs])
     print_profile(profile)
     if args.out:
         args.out.write_text(json.dumps({"steady": profile}, indent=2))
         print(f"\nProfile written to {args.out}")
+    if args.energy_profile_out:
+        args.energy_profile_out.write_text(json.dumps(to_energy_profile(profile), indent=2))
+        print(f"Profile in the format of the original schedulers written to {args.energy_profile_out}")
 
 
 if __name__ == "__main__":

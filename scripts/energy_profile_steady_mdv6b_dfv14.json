@@ -1,0 +1,56 @@
+{
+  "wadas1:GPU": {
+    "CLASSIFICATION": 1.505,
+    "DETECTION": 1.071
+  },
+  "wadas1:NPU": {
+    "DETECTION": 0.534
+  },
+  "wadas2:GPU": {
+    "CLASSIFICATION": 1.534,
+    "DETECTION": 0.942
+  },
+  "wadas2:NPU": {
+    "DETECTION": 0.432
+  },
+  "wadas3:GPU": {
+    "CLASSIFICATION": 8.987,
+    "DETECTION": 6.159
+  },
+  "wadas4:GPU": {
+    "CLASSIFICATION": 9.934,
+    "DETECTION": 6.719
+  },
+  "wadas5:GPU": {
+    "CLASSIFICATION": 7.483,
+    "DETECTION": 4.581
+  },
+  "latency": {
+    "wadas1:GPU": {
+      "CLASSIFICATION": 0.118,
+      "DETECTION": 0.0848
+    },
+    "wadas1:NPU": {
+      "DETECTION": 0.0619
+    },
+    "wadas2:GPU": {
+      "CLASSIFICATION": 0.1286,
+      "DETECTION": 0.0858
+    },
+    "wadas2:NPU": {
+      "DETECTION": 0.0587
+    },
+    "wadas3:GPU": {
+      "CLASSIFICATION": 0.1835,
+      "DETECTION": 0.1292
+    },
+    "wadas4:GPU": {
+      "CLASSIFICATION": 0.1846,
+      "DETECTION": 0.1275
+    },
+    "wadas5:GPU": {
+      "CLASSIFICATION": 0.1648,
+      "DETECTION": 0.1102
+    }
+  }
+}

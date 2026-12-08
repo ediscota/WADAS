@@ -1,59 +1,78 @@
 #!/usr/bin/env bash
-# Description: Compare the unified scheduler with the schedulers already tried, on the
-# continuous-stream stress test (scripts/run_stress.py): a ramp of streams at 1 frame/s, each with
-# its own pipeline placed once, until the cluster stops being able to sustain them.
+# Description: Compare the unified scheduler with the three original ones on the continuous-stream
+# stress test (scripts/run_stress.py): a ramp of streams at 1 frame/s, each with its own pipeline
+# placed once, until the cluster stops being able to sustain them.
 #
-# Configurations (CONFIGS chooses a subset; the first four are the ones shown to Intel, run again
-# in the same series so that a drift of the machines does not favour one):
+# The comparison must be between schedulers, not between profiles or between rules about the NPU.
+# So the original schedulers are run in two forms:
+#   - as they were (monorig, actpend): no profile, the NPU takes one task at a time;
+#   - at their best (monsteady, actsteady, critsteady): the same steady-state profile as the
+#     unified scheduler, the NPU shared between detections, and the pending-placement penalty at
+#     the same fraction of the item cost as in the setting of the first campaign (5 J on a task of
+#     16.7 J: 30 %, so 0.15 J on an item of 0.5 J and 0.02 s on an item of 0.06 s).
+#
+# Configurations (CONFIGS chooses a subset):
 #   monorig     Resource-Aware, original (MONITORING)
-#   monenergy   Resource-Aware on the energy profile, with the pending-placement penalty
 #   actpend     Performance-Aware with the pending-placement penalty (ACTUATOR)
-#   critenergy  Trade-Off on the energy profile, with the pending-placement penalty (CRITICAL)
+#   monsteady   Resource-Aware on the steady-state energy, NPU shared
+#   actsteady   Performance-Aware on the steady-state time, NPU shared
+#   critsteady  Trade-Off on steady-state energy x time, NPU shared
 #   unimon      unified scheduler, MONITORING weights (time 0.3, energy 1)
 #   uniact      unified scheduler, ACTUATOR weights (time 1, energy 0)
 #   unicrit     unified scheduler, CRITICAL weights (time 1, energy 1)
-# The unified scheduler reads the steady-state profile (scripts/steady_profile_mdv6b_dfv14.json),
-# the others the per-task energy profile they used before (PROFILE).
+# Two more reproduce what was shown to Intel, with the profile of one whole task and one task
+# per NPU (not in the default list): monenergy, critenergy.
 #
 # Run it on the Ray head node with the cluster and the exporters (including the power
 # exporter) up, in the background so that it survives the end of the ssh session:
 #
-#   setsid bash scripts/run_unified_stress.sh > /tmp/unified_stress.log 2>&1 < /dev/null &
+#   REPS=3 setsid bash scripts/run_unified_stress.sh > /tmp/unified_stress.log 2>&1 < /dev/null &
 #
 # Run ids: <PREFIX>_<config>_<rep>, results in ~/wadas_results. Repetitions alternate the order
 # of the configurations. REPS, STEPS and CONFIGS choose the size; a quick check of the setup:
 #
-#   CONFIGS=unimon STEPS=1,2 PREFIX=check bash scripts/run_unified_stress.sh
+#   CONFIGS="unimon monsteady" STEPS=2,4 PREFIX=check bash scripts/run_unified_stress.sh
 #
-# Duration: a ramp is about 3.5 minutes per step, 10 to 11 steps for the schedulers that reach
-# the limit (about 40 minutes), fewer for the ones that stop early; the seven configurations take
-# about 4 hours per repetition.
+# Duration: a ramp is about 3.5 minutes per step, 9 steps for the schedulers that reach the limit
+# (about 30 minutes), fewer for the ones that stop early: the eight configurations take about
+# 3.5 hours per repetition.
 
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
-PREFIX="${PREFIX:-st9}"
+PREFIX="${PREFIX:-st10}"
 REPS="${REPS:-1}"
-STEPS="${STEPS:-1,2,4,6,8,12,16,20,24,28,32}"
-CONFIGS="${CONFIGS:-monorig monenergy actpend critenergy unimon uniact unicrit}"
+STEPS="${STEPS:-2,4,8,12,16,20,24,28,32}"
+CONFIGS="${CONFIGS:-monorig actpend monsteady actsteady critsteady unimon uniact unicrit}"
 DETECTION_MODEL="${DETECTION_MODEL:-MDV6b-yolov9c}"
 CLASSIFICATION_MODEL="${CLASSIFICATION_MODEL:-DFv1.4}"
 PROFILE="${PROFILE:-scripts/energy_profile_mdv6b_dfv14.json}"
+STEADY_ORIGINAL="${STEADY_ORIGINAL:-scripts/energy_profile_steady_mdv6b_dfv14.json}"
+PENALTY_J="${PENALTY_J:-0.15}"
+PENALTY_S="${PENALTY_S:-0.02}"
 
 source .venv/bin/activate
 export PYTHONPATH="${PYTHONPATH:-}:$PWD"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 export OPENCL_VENDOR_PATH=/etc/OpenCL/vendors
 
-ENERGY="{\"energy_profile\": \"$PROFILE\", \"pending_penalty\": 5}"
+PER_TASK="{\"energy_profile\": \"$PROFILE\", \"pending_penalty\": 5}"
+MONSTEADY="{\"energy_profile\": \"$STEADY_ORIGINAL\", \"pending_penalty\": $PENALTY_J, \"npu_shared\": true}"
+ACTSTEADY="{\"latency_profile\": \"$STEADY_ORIGINAL\", \"pending_penalty\": $PENALTY_S, \"npu_shared\": true}"
+CRITSTEADY="{\"energy_profile\": \"$STEADY_ORIGINAL\", \"latency_profile\": \"$STEADY_ORIGINAL\", \"pending_penalty\": $PENALTY_S, \"npu_shared\": true}"
 UNIFIED='{"scheduler": "unified"}'
 
-# Stop now, not after an hour of the series, if the unified scheduler cannot load its profile
+# Stop now, not after an hour of the series, if a profile cannot be loaded
 python -c "
-from wadas.ai.schedulers import DEFAULT_STEADY_PROFILE, load_steady_profile
-profile = load_steady_profile(DEFAULT_STEADY_PROFILE)
-print('steady profile:', len(profile), 'devices')
-" || { echo "Cannot load the steady-state profile"; exit 1; }
+from wadas.ai.schedulers import (
+    DEFAULT_STEADY_PROFILE, load_energy_profile, load_latency_profile, load_steady_profile,
+)
+steady = load_steady_profile(DEFAULT_STEADY_PROFILE)
+energy = load_energy_profile('$STEADY_ORIGINAL')
+latency = load_latency_profile('$STEADY_ORIGINAL')
+print('steady profile:', len(steady), 'devices; original format:', len(energy) - 1, 'and',
+      len(latency), 'devices')
+" || { echo "Cannot load the profiles"; exit 1; }
 
 run() {  # run <config> <rep> <use case> <scheduler params>
   echo "=== $(date +%H:%M:%S) $PREFIX $1 rep $2"
@@ -72,12 +91,15 @@ for rep in $(seq 1 "$REPS"); do
   for config in $configs; do
     case "$config" in
       monorig) run monorig "$rep" MONITORING '{}' ;;
-      monenergy) run monenergy "$rep" MONITORING "$ENERGY" ;;
       actpend) run actpend "$rep" ACTUATOR '{"pending_penalty": 0.05}' ;;
-      critenergy) run critenergy "$rep" CRITICAL "$ENERGY" ;;
+      monsteady) run monsteady "$rep" MONITORING "$MONSTEADY" ;;
+      actsteady) run actsteady "$rep" ACTUATOR "$ACTSTEADY" ;;
+      critsteady) run critsteady "$rep" CRITICAL "$CRITSTEADY" ;;
       unimon) run unimon "$rep" MONITORING "$UNIFIED" ;;
       uniact) run uniact "$rep" ACTUATOR "$UNIFIED" ;;
       unicrit) run unicrit "$rep" CRITICAL "$UNIFIED" ;;
+      monenergy) run monenergy "$rep" MONITORING "$PER_TASK" ;;
+      critenergy) run critenergy "$rep" CRITICAL "$PER_TASK" ;;
       *) echo "Unknown configuration: $config"; exit 1 ;;
     esac
   done

@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from build_steady_profile import build_profile, main, read_run  # noqa: E402
+from build_steady_profile import (  # noqa: E402
+    build_profile,
+    main,
+    read_run,
+    to_energy_profile,
+)
 from run_stress import FRAME_FIELDS, STEP_FIELDS  # noqa: E402
 
 WINDOW = 100.0
@@ -79,3 +84,29 @@ def test_the_profile_is_written_as_json(tmp_path, capsys):
     profile = json.loads(out.read_text())["steady"]
     assert set(profile) == {"wadas2:NPU", "wadas4:GPU"}
     assert "wadas2:NPU" in capsys.readouterr().out
+
+
+def test_energy_profile_format_of_the_original_schedulers():
+    steady = {
+        "wadas1:NPU": {"DETECTION": {"s": 0.06, "J": 0.5, "items": 10}},
+        "wadas1:GPU": {
+            "DETECTION": {"s": 0.08, "J": 1.0, "items": 10},
+            "CLASSIFICATION": {"s": 0.12, "J": 1.5, "items": 10},
+        },
+    }
+    assert to_energy_profile(steady) == {
+        "wadas1:NPU": {"DETECTION": 0.5},
+        "wadas1:GPU": {"DETECTION": 1.0, "CLASSIFICATION": 1.5},
+        "latency": {
+            "wadas1:NPU": {"DETECTION": 0.06},
+            "wadas1:GPU": {"DETECTION": 0.08, "CLASSIFICATION": 0.12},
+        },
+    }
+
+
+def test_the_committed_profiles_hold_the_same_figures():
+    """The original schedulers and the unified one must read the same profile."""
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    steady = json.loads((scripts / "steady_profile_mdv6b_dfv14.json").read_text())["steady"]
+    original = json.loads((scripts / "energy_profile_steady_mdv6b_dfv14.json").read_text())
+    assert original == to_energy_profile(steady)
