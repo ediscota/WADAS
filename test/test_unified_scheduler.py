@@ -6,6 +6,7 @@ from wadas.ai.placements import actor_name, active_placements, parse_actor_name
 from wadas.ai.schedulers import (
     MAX_UTILISATION,
     UNIFIED_WEIGHTS,
+    Scheduler,
     UnifiedScheduler,
     load_steady_profile,
 )
@@ -29,10 +30,30 @@ PROFILE = {
 }
 
 NODES = {
-    "id1": {"hostname": "wadas1", "resources": {"CPU": 6, "GPU": 1, "NPU": 1}},
-    "id2": {"hostname": "wadas2", "resources": {"CPU": 6, "GPU": 1, "NPU": 1}},
-    "id3": {"hostname": "wadas3", "resources": {"CPU": 6, "GPU": 1}},
+    "id1": {"hostname": "wadas1", "ip": "10.0.0.1", "resources": {"CPU": 6, "GPU": 1, "NPU": 1}},
+    "id2": {"hostname": "wadas2", "ip": "10.0.0.2", "resources": {"CPU": 6, "GPU": 1, "NPU": 1}},
+    "id3": {"hostname": "wadas3", "ip": "10.0.0.3", "resources": {"CPU": 6, "GPU": 1}},
 }
+
+# Utilisation read from the exporters, in percent: {(ip, port): value}. 8000 is the NPU, 8002
+# the GPU. A device that is not listed cannot be read.
+EXPORTERS = {}
+
+
+def fake_url_to_metric(self, url, target_metrics):
+    host, _, port = url.removeprefix("http://").partition(":")
+    value = EXPORTERS.get((host, int(port)))
+    if value is None:
+        return {}
+    return {next(iter(target_metrics)): value}
+
+
+@pytest.fixture
+def exporters():
+    EXPORTERS.clear()
+    with patch.object(Scheduler, "url_to_metric", fake_url_to_metric):
+        yield EXPORTERS
+    EXPORTERS.clear()
 
 
 def make(use_case="MONITORING", placements=(), nodes=None, **kwargs):
@@ -212,3 +233,58 @@ def test_active_placements_reads_the_named_actors_of_every_namespace():
 def test_active_placements_survives_a_ray_failure():
     with patch("ray.util.list_named_actors", side_effect=RuntimeError("no cluster")):
         assert active_placements() == []
+
+
+def test_the_state_is_static_by_default_and_validated():
+    assert make().state == "static"
+    with pytest.raises(ValueError):
+        UnifiedScheduler(use_case="MONITORING", profile=PROFILE, state="hybrid")
+
+
+def test_static_state_ignores_the_exporters(exporters):
+    exporters[("10.0.0.2", 8000)] = 95.0  # the NPU of wadas2 reads full
+    detection, _ = make("ACTUATOR").best_nodes_det_class()
+    assert where(detection) == ("wadas2", "NPU")
+
+
+def test_live_state_leaves_a_busy_device_to_the_next_stream(exporters):
+    exporters[("10.0.0.2", 8000)] = 90.0  # the NPU of wadas2 is 90 % busy, no model placed on it
+    detection, _ = make("ACTUATOR", state="live").best_nodes_det_class()
+    assert where(detection) == ("wadas1", "NPU")
+
+
+def test_live_utilisation_is_a_percentage_and_is_clamped(exporters):
+    exporters[("10.0.0.1", 8002)] = 250.0
+    exporters[("10.0.0.2", 8002)] = -5.0
+    scheduler = make("ACTUATOR", state="live")
+    live = scheduler._live_utilisation(dict(NODES), {})
+    assert live["wadas1:GPU"] == 1.0
+    assert live["wadas2:GPU"] == 0.0
+
+
+def test_live_state_reads_the_npu_only_where_there_is_one(exporters):
+    exporters[("10.0.0.3", 8000)] = 50.0  # wadas3 has no NPU: this reading must not be used
+    live = make("ACTUATOR", state="live")._live_utilisation(dict(NODES), {})
+    assert "wadas3:NPU" not in live
+
+
+def test_live_state_falls_back_to_the_placed_models_when_an_exporter_is_down(exporters):
+    # Nothing can be read; 15 streams are placed on the NPU of wadas2: it still looks busy
+    placements = [("id2", "NPU", "DETECTION")] * 15
+    detection, _ = make("ACTUATOR", placements, state="live").best_nodes_det_class()
+    assert where(detection) == ("wadas1", "NPU")
+
+
+def test_live_reading_replaces_the_count_of_the_placed_models(exporters):
+    # 15 streams are placed on the NPU of wadas2, but the device reads idle: live trusts it
+    exporters[("10.0.0.2", 8000)] = 0.0
+    placements = [("id2", "NPU", "DETECTION")] * 15
+    detection, _ = make("ACTUATOR", placements, state="live").best_nodes_det_class()
+    assert where(detection) == ("wadas2", "NPU")
+
+
+def test_live_state_counts_the_detection_for_the_classification(exporters):
+    exporters[("10.0.0.3", 8002)] = 10.0
+    scheduler = make("ACTUATOR", nodes={"id3": NODES["id3"]}, state="live")
+    scheduler.best_nodes_det_class()
+    assert scheduler._load["wadas3:GPU"] == pytest.approx(0.10 + 0.1292 + 0.1835)

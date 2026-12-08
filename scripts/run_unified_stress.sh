@@ -20,6 +20,12 @@
 #   unimon      unified scheduler, MONITORING weights (time 0.3, energy 1)
 #   uniact      unified scheduler, ACTUATOR weights (time 1, energy 0)
 #   unicrit     unified scheduler, CRITICAL weights (time 1, energy 1)
+#   unimonlive, uniactlive, unicritlive
+#               the same three, with the load of every device read from the utilisation
+#               exporters instead of counted from the models placed on it (state "live"): same
+#               policy and weights, only the source of the load changes. The joules always come
+#               from the profile. The device of a stream is chosen once, so a model just placed
+#               does not show in the readings yet.
 # Two more reproduce what was shown to Intel, with the profile of one whole task and one task
 # per NPU (not in the default list): monenergy, critenergy.
 #
@@ -34,8 +40,8 @@
 #   CONFIGS="unimon monsteady" STEPS=2,4 PREFIX=check bash scripts/run_unified_stress.sh
 #
 # Duration: a ramp is about 3.5 minutes per step, 9 steps for the schedulers that reach the limit
-# (about 30 minutes), fewer for the ones that stop early: the eight configurations take about
-# 3.5 hours per repetition.
+# (about 30 minutes), fewer for the ones that stop early: the eleven configurations take about
+# 5 hours per repetition.
 
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -43,7 +49,9 @@ cd "$(dirname "$0")/.." || exit 1
 PREFIX="${PREFIX:-st10}"
 REPS="${REPS:-1}"
 STEPS="${STEPS:-2,4,8,12,16,20,24,28,32}"
-CONFIGS="${CONFIGS:-monorig actpend monsteady actsteady critsteady unimon uniact unicrit}"
+DEFAULT_CONFIGS="monorig actpend monsteady actsteady critsteady unimon uniact unicrit"
+DEFAULT_CONFIGS="$DEFAULT_CONFIGS unimonlive uniactlive unicritlive"
+CONFIGS="${CONFIGS:-$DEFAULT_CONFIGS}"
 DETECTION_MODEL="${DETECTION_MODEL:-MDV6b-yolov9c}"
 CLASSIFICATION_MODEL="${CLASSIFICATION_MODEL:-DFv1.4}"
 PROFILE="${PROFILE:-scripts/energy_profile_mdv6b_dfv14.json}"
@@ -61,6 +69,7 @@ MONSTEADY="{\"energy_profile\": \"$STEADY_ORIGINAL\", \"pending_penalty\": $PENA
 ACTSTEADY="{\"latency_profile\": \"$STEADY_ORIGINAL\", \"pending_penalty\": $PENALTY_S, \"npu_shared\": true}"
 CRITSTEADY="{\"energy_profile\": \"$STEADY_ORIGINAL\", \"latency_profile\": \"$STEADY_ORIGINAL\", \"pending_penalty\": $PENALTY_S, \"npu_shared\": true}"
 UNIFIED='{"scheduler": "unified"}'
+UNIFIED_LIVE='{"scheduler": "unified", "state": "live"}'
 
 # Stop now, not after an hour of the series, if a profile cannot be loaded
 python -c "
@@ -98,6 +107,9 @@ for rep in $(seq 1 "$REPS"); do
       unimon) run unimon "$rep" MONITORING "$UNIFIED" ;;
       uniact) run uniact "$rep" ACTUATOR "$UNIFIED" ;;
       unicrit) run unicrit "$rep" CRITICAL "$UNIFIED" ;;
+      unimonlive) run unimonlive "$rep" MONITORING "$UNIFIED_LIVE" ;;
+      uniactlive) run uniactlive "$rep" ACTUATOR "$UNIFIED_LIVE" ;;
+      unicritlive) run unicritlive "$rep" CRITICAL "$UNIFIED_LIVE" ;;
       monenergy) run monenergy "$rep" MONITORING "$PER_TASK" ;;
       critenergy) run critenergy "$rep" CRITICAL "$PER_TASK" ;;
       *) echo "Unknown configuration: $config"; exit 1 ;;

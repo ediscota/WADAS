@@ -737,6 +737,13 @@ MAX_UTILISATION = 0.95
 # Devices that may host a model, per role: the NPU only accelerates the detection.
 UNIFIED_DEVICES = {"DETECTION": ("NPU", "GPU"), "CLASSIFICATION": ("GPU",)}
 
+# Where the unified scheduler takes the load of a device from: "static" counts the models placed
+# on it (wadas.ai.placements); "live" reads its utilisation from the node exporters.
+UNIFIED_STATES = ("static", "live")
+
+# Utilisation exporters of the nodes: device -> (port, metric), a percentage 0-100.
+UNIFIED_EXPORTERS = {"NPU": (8000, "npu_utilization"), "GPU": (8002, "gpu_utilization")}
+
 
 def load_steady_profile(profile):
     """Return {"host:DEVICE": {"DETECTION": {"s": seconds, "J": joules}, ...}}, from a dict or
@@ -768,6 +775,12 @@ class UnifiedScheduler(Scheduler):
     It places the models of one pipeline, once, as the other schedulers do: for a pipeline that
     lives for minutes the load it adds is counted from the moment its models exist, and
     forgotten when they end, so nothing has to be released.
+
+    `state` chooses where the load u of a device comes from, with the same policy and weights:
+    "static" (default) counts the models placed on it, as above; "live" reads the utilisation of
+    the device from the node exporters, which is what the device is doing right now but does not
+    show yet the models just placed (they take seconds to start working). A device whose
+    exporter cannot be read keeps the load of its placed models.
     """
 
     def __init__(
@@ -777,9 +790,13 @@ class UnifiedScheduler(Scheduler):
         profile=DEFAULT_STEADY_PROFILE,
         weights=None,
         fps=1.0,
+        state="static",
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        if state not in UNIFIED_STATES:
+            raise ValueError(f"state must be one of {UNIFIED_STATES}, got {state!r}")
+        self.state = state
         if weights is None:
             if use_case not in UNIFIED_WEIGHTS:
                 raise ValueError(
@@ -800,6 +817,22 @@ class UnifiedScheduler(Scheduler):
             key = f"{hostnames.get(node_id)}:{device}"
             if entry := self.profile.get(key, {}).get(role):
                 load[key] = load.get(key, 0.0) + self.fps * entry["s"]
+        return load
+
+    def _live_utilisation(self, nodes, placed):
+        """{"host:DEVICE": fraction of the time busy} read from the exporters of the nodes now.
+        A device that cannot be read keeps its value in `placed`."""
+        load = dict(placed)
+        for info in nodes.values():
+            for device, (port, metric) in UNIFIED_EXPORTERS.items():
+                if info["resources"].get(device, 0) <= 0:
+                    continue
+                key = f"{info.get('hostname')}:{device}"
+                value = self.url_to_metric(f"http://{info['ip']}:{port}", {metric}).get(metric)
+                if value is None:
+                    logger.warning("No %s reading from %s: using its placed models", metric, key)
+                    continue
+                load[key] = min(max(value / 100.0, 0.0), 1.0)
         return load
 
     def _candidates(self, nodes, role):
@@ -837,6 +870,8 @@ class UnifiedScheduler(Scheduler):
     def best_nodes_det_class(self):
         nodes = self.find_nodes()
         self._load = self._utilisation(nodes)
+        if self.state == "live":
+            self._load = self._live_utilisation(nodes, self._load)
         best_detection = self._best_node(nodes, "DETECTION")
         best_classification = self._best_node(nodes, "CLASSIFICATION")
         return best_detection, best_classification
