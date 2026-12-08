@@ -36,7 +36,9 @@ from wadas.ai.schedulers import (
     MonitoringScheduler,
     OptimumScheduler,
     PinnedScheduler,
+    UnifiedScheduler,
 )
+from wadas.ai.placements import actor_name
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +80,14 @@ class DetectionPipeline:
         if self.distributed_inference:
             ray.init()
 
-            if not (scheduler_cls := USECASE_TO_SCHEDULER.get(use_case)):
+            params = dict(scheduler_params or {})
+            if params.pop("scheduler", None) == "unified":
+                # One scheduler for every use case: the use case only sets its weights
+                self.scheduler = UnifiedScheduler(use_case=use_case, **params)
+            elif scheduler_cls := USECASE_TO_SCHEDULER.get(use_case):
+                self.scheduler = scheduler_cls(**params)
+            else:
                 raise ValueError("Invalid use case: " + use_case)
-            self.scheduler = scheduler_cls(**(scheduler_params or {}))
             self.best_detection_node, self.best_classification_node = (
                 self.scheduler.best_nodes_det_class()
             )
@@ -125,9 +132,16 @@ class DetectionPipeline:
                 "detection" if is_detector else "classification",
                 target_node["id_node"],
             )
+            # The name tells the schedulers which model is on which node and device
+            name = actor_name(
+                "DETECTION" if is_detector else "CLASSIFICATION",
+                kwargs.get("device", "auto"),
+                target_node["id_node"],
+            )
             return (
                 ray.remote(cls)
                 .options(
+                    name=name,
                     scheduling_strategy=NodeAffinitySchedulingStrategy(
                         node_id=target_node["id_node"],
                         soft=False,

@@ -28,6 +28,7 @@ import ray
 import requests
 
 from wadas.ai.pending_load import PendingLoad, read_pending, reserve
+from wadas.ai.placements import active_placements
 
 logger = logging.getLogger(__name__)
 
@@ -714,6 +715,131 @@ class OptimumScheduler(Scheduler):
         if best_node:
             self.save_best_score(best_node["id_node"], best_score, role)
         return best_node
+
+
+# Weights (time, energy) of the unified scheduler for every use case: the use case is fixed
+# before the system runs, and it only changes what "best" means. They are a first setting, to be
+# tuned.
+UNIFIED_WEIGHTS = {
+    "ACTUATOR": (1.0, 0.0),
+    "CRITICAL": (1.0, 1.0),
+    "MONITORING": (0.3, 1.0),
+}
+
+# Steady-state profile used by the unified scheduler unless another is given (see
+# scripts/build_steady_profile.py).
+DEFAULT_STEADY_PROFILE = "scripts/steady_profile_mdv6b_dfv14.json"
+
+# A device used more than this fraction of the time is considered full: it is chosen only if no
+# other is left, and the wait is computed as if it were at this fraction.
+MAX_UTILISATION = 0.95
+
+# Devices that may host a model, per role: the NPU only accelerates the detection.
+UNIFIED_DEVICES = {"DETECTION": ("NPU", "GPU"), "CLASSIFICATION": ("GPU",)}
+
+
+def load_steady_profile(profile):
+    """Return {"host:DEVICE": {"DETECTION": {"s": seconds, "J": joules}, ...}}, from a dict or
+    from the path of a JSON file made by scripts/build_steady_profile.py."""
+    loaded = load_energy_profile(profile)
+    if not loaded:
+        raise ValueError("The unified scheduler needs a steady-state profile")
+    return loaded.get("steady", loaded)
+
+
+class UnifiedScheduler(Scheduler):
+    """One scheduler for every use case: the lowest cost wins,
+
+        cost(d) = w_time * wait(d) / t_ref + w_energy * joules(d) / J_ref
+
+    where d is a device of a node, `joules` the energy of one item on it and `wait` the time an
+    item takes to be done there, both from the steady-state profile. The use case only sets the
+    two weights (UNIFIED_WEIGHTS): ACTUATOR looks at the time alone, MONITORING mostly at the
+    energy, CRITICAL at both. t_ref and J_ref are the largest wait and energy among the
+    candidates of the same role, which brings the two terms to the same scale.
+
+    The wait grows with how busy the device is. A stream sends `fps` items per second, each
+    keeping the device busy for `s` seconds (the profile): the models already placed on it
+    (`wadas.ai.placements`, the actors alive now) use a fraction u = sum of fps * s of its time,
+    and an item takes s / (1 - u) to be done, as a queue gets longer when its server is
+    busier. A device above MAX_UTILISATION is chosen only if no other is left. The detection of
+    the stream is placed first and counted before the classification, which may share its GPU.
+
+    It places the models of one pipeline, once, as the other schedulers do: for a pipeline that
+    lives for minutes the load it adds is counted from the moment its models exist, and
+    forgotten when they end, so nothing has to be released.
+    """
+
+    def __init__(
+        self,
+        *args,
+        use_case="MONITORING",
+        profile=DEFAULT_STEADY_PROFILE,
+        weights=None,
+        fps=1.0,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        if weights is None:
+            if use_case not in UNIFIED_WEIGHTS:
+                raise ValueError(
+                    f"use_case must be one of {tuple(UNIFIED_WEIGHTS)}, got {use_case!r}"
+                )
+            weights = UNIFIED_WEIGHTS[use_case]
+        self.use_case = use_case
+        self.w_time, self.w_energy = weights
+        self.profile = load_steady_profile(profile)
+        self.fps = fps
+        self._load = {}
+
+    def _utilisation(self, nodes):
+        """{"host:DEVICE": fraction of the time busy} from the models alive now."""
+        hostnames = {node_id: info.get("hostname") for node_id, info in nodes.items()}
+        load = {}
+        for node_id, device, role in active_placements():
+            key = f"{hostnames.get(node_id)}:{device}"
+            if entry := self.profile.get(key, {}).get(role):
+                load[key] = load.get(key, 0.0) + self.fps * entry["s"]
+        return load
+
+    def _candidates(self, nodes, role):
+        """[(node_id, device, key, seconds, joules, utilisation if the item is placed here)]"""
+        candidates = []
+        for node_id, info in nodes.items():
+            for device in UNIFIED_DEVICES[role]:
+                if info["resources"].get(device, 0) <= 0:
+                    continue
+                key = f"{info.get('hostname')}:{device}"
+                if not (entry := self.profile.get(key, {}).get(role)):
+                    continue
+                utilisation = self._load.get(key, 0.0) + self.fps * entry["s"]
+                candidates.append((node_id, device, key, entry["s"], entry["J"], utilisation))
+        return candidates
+
+    def _best_node(self, nodes, role):
+        candidates = self._candidates(nodes, role)
+        if not candidates:
+            return {}
+        pool = [c for c in candidates if c[5] <= MAX_UTILISATION] or candidates
+        waits = {c[2]: c[3] / (1.0 - min(c[5], MAX_UTILISATION)) for c in pool}
+        t_ref = max(waits.values()) or 1.0
+        j_ref = max(c[4] for c in pool) or 1.0
+
+        def cost(c):
+            return self.w_time * waits[c[2]] / t_ref + self.w_energy * c[4] / j_ref
+
+        best = min(pool, key=lambda c: (cost(c), c[4], c[2]))
+        node_id, device, key, seconds, _, _ = best
+        self._load[key] = self._load.get(key, 0.0) + self.fps * seconds
+        self.save_best_score(node_id, cost(best), role)
+        return {"id_node": node_id, "device": device}
+
+    def best_nodes_det_class(self):
+        nodes = self.find_nodes()
+        self._load = self._utilisation(nodes)
+        best_detection = self._best_node(nodes, "DETECTION")
+        best_classification = self._best_node(nodes, "CLASSIFICATION")
+        return best_detection, best_classification
 
 
 class PinnedScheduler(Scheduler):
