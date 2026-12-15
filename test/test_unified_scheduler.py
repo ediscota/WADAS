@@ -288,3 +288,61 @@ def test_live_state_counts_the_detection_for_the_classification(exporters):
     scheduler = make("ACTUATOR", nodes={"id3": NODES["id3"]}, state="live")
     scheduler.best_nodes_det_class()
     assert scheduler._load["wadas3:GPU"] == pytest.approx(0.10 + 0.1292 + 0.1835)
+
+
+def read_log(path):
+    import json
+
+    return [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()]
+
+
+def test_decision_log_records_the_load_seen_and_the_choice(tmp_path):
+    log = tmp_path / "decisions.jsonl"
+    scheduler = make("MONITORING", placements=[("id2", "NPU", "DETECTION")], decision_log=str(log))
+    detection, classification = scheduler.best_nodes_det_class()
+    records = read_log(log)
+    assert [r["role"] for r in records] == ["DETECTION", "CLASSIFICATION"]
+    first = records[0]
+    assert first["state"] == "static" and first["n_placed"] == 1
+    assert first["chosen"] == "%s:%s" % where(detection)
+    seen = {c["key"]: c for c in first["candidates"]}
+    assert seen["wadas2:NPU"]["u_seen"] == pytest.approx(0.0587)
+    assert seen["wadas2:NPU"]["source"] == "placed"
+    assert seen["wadas1:NPU"]["u_seen"] == 0.0 and seen["wadas1:NPU"]["source"] == "none"
+    assert seen["wadas1:NPU"]["u_after"] == pytest.approx(0.0619)
+
+
+def test_decision_log_shows_the_detection_counted_for_the_classification(tmp_path):
+    log = tmp_path / "decisions.jsonl"
+    scheduler = make("ACTUATOR", decision_log=str(log))
+    detection, _ = scheduler.best_nodes_det_class()
+    detection_record, classification_record = read_log(log)
+    key = detection_record["chosen"]
+    seen = {c["key"]: c["u_seen"] for c in classification_record["candidates"]}
+    if key in seen:  # the classification may share the GPU of the detection
+        assert seen[key] > 0.0
+
+
+def test_decision_log_marks_the_load_read_from_the_exporters(tmp_path, exporters):
+    exporters[("10.0.0.1", 8000)] = 40.0
+    log = tmp_path / "decisions.jsonl"
+    scheduler = make("MONITORING", state="live", decision_log=str(log))
+    scheduler.best_nodes_det_class()
+    seen = {c["key"]: c for c in read_log(log)[0]["candidates"]}
+    assert seen["wadas1:NPU"]["source"] == "exporter"
+    assert seen["wadas1:NPU"]["u_seen"] == pytest.approx(0.4)
+    assert seen["wadas2:NPU"]["source"] == "none"  # no reading and no placed model
+
+
+def test_no_log_without_a_path(tmp_path, monkeypatch):
+    monkeypatch.delenv("WADAS_DECISION_LOG", raising=False)
+    scheduler = make("MONITORING")
+    scheduler.best_nodes_det_class()
+    assert scheduler.decision_log is None
+
+
+def test_the_log_path_can_come_from_the_environment(tmp_path, monkeypatch):
+    log = tmp_path / "env.jsonl"
+    monkeypatch.setenv("WADAS_DECISION_LOG", str(log))
+    make("MONITORING").best_nodes_det_class()
+    assert len(read_log(log)) == 2

@@ -26,6 +26,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import platform
 import subprocess
 import sys
@@ -119,6 +120,12 @@ def parse_args(argv=None):
         "--extra-steps", type=int, default=1, help="Steps run after the first unsustainable one"
     )
     parser.add_argument("--measure-energy", action="store_true")
+    parser.add_argument(
+        "--decision-log",
+        action="store_true",
+        help="The unified scheduler writes decisions.jsonl in the run folder "
+        "(see scripts/check_decisions.py)",
+    )
     parser.add_argument(
         "--idle-seconds", type=float, default=30.0, help="Idle power measured before the first step"
     )
@@ -373,6 +380,9 @@ def main(argv=None):
 
     run_dir = args.results_dir.expanduser() / args.run_id
     run_dir.mkdir(parents=True)
+    if args.decision_log:
+        # The streams are subprocesses: they inherit it
+        os.environ["WADAS_DECISION_LOG"] = str(run_dir / "decisions.jsonl")
     write_metadata(args, run_dir, videos)
 
     node_names = alive_node_names()

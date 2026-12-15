@@ -86,7 +86,7 @@ print('steady profile:', len(steady), 'devices; original format:', len(energy) -
 run() {  # run <config> <rep> <use case> <scheduler params>
   echo "=== $(date +%H:%M:%S) $PREFIX $1 rep $2"
   python scripts/run_stress.py --use-case "$3" --scheduler-params "$4" --steps "$STEPS" \
-    --measure-energy --detection-model "$DETECTION_MODEL" \
+    --measure-energy --decision-log --detection-model "$DETECTION_MODEL" \
     --classification-model "$CLASSIFICATION_MODEL" --run-id "${PREFIX}_$1_$2"
 }
 

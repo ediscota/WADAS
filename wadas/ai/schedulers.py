@@ -20,7 +20,9 @@
 
 import json
 import logging
+import os
 import re
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -744,6 +746,10 @@ UNIFIED_STATES = ("static", "live")
 # Utilisation exporters of the nodes: device -> (port, metric), a percentage 0-100.
 UNIFIED_EXPORTERS = {"NPU": (8000, "npu_utilization"), "GPU": (8002, "gpu_utilization")}
 
+# If this environment variable names a file, the unified scheduler appends to it one JSON line per
+# model it places (see UnifiedScheduler._log_decision), to check what load it saw and chose from.
+DECISION_LOG_ENV = "WADAS_DECISION_LOG"
+
 
 def load_steady_profile(profile):
     """Return {"host:DEVICE": {"DETECTION": {"s": seconds, "J": joules}, ...}}, from a dict or
@@ -791,6 +797,7 @@ class UnifiedScheduler(Scheduler):
         weights=None,
         fps=1.0,
         state="static",
+        decision_log=None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -808,6 +815,48 @@ class UnifiedScheduler(Scheduler):
         self.profile = load_steady_profile(profile)
         self.fps = fps
         self._load = {}
+        self.decision_log = decision_log or os.environ.get(DECISION_LOG_ENV)
+        self._sources = {}
+
+    def _log_decision(self, role, candidates, pool, waits, t_ref, j_ref, cost, best):
+        """Append one JSON line for this placement: the load it saw on every candidate, where it
+        came from, the cost of each and the choice. A device whose load never moves from one
+        decision to the next, while models are being placed on it, shows a load that is not
+        updated (scripts/check_decisions.py looks for it). Never stops the scheduling."""
+        if not self.decision_log:
+            return
+        pooled = {c[2] for c in pool}
+        record = {
+            "t": round(time.time(), 3),
+            "pid": os.getpid(),
+            "use_case": self.use_case,
+            "state": self.state,
+            "role": role,
+            "weights": [self.w_time, self.w_energy],
+            "n_placed": self._sources.get("n_placed"),
+            "t_ref": t_ref,
+            "j_ref": j_ref,
+            "chosen": best[2],
+            "candidates": [
+                {
+                    "key": c[2],
+                    "s": c[3],
+                    "J": c[4],
+                    "u_seen": round(self._load.get(c[2], 0.0), 4),
+                    "u_after": round(c[5], 4),
+                    "source": self._sources.get(c[2], "none"),
+                    "in_pool": c[2] in pooled,
+                    "wait": round(waits[c[2]], 5) if c[2] in waits else None,
+                    "cost": round(cost(c), 5) if c[2] in waits else None,
+                }
+                for c in candidates
+            ],
+        }
+        try:
+            with open(self.decision_log, "a", encoding="utf8") as handle:
+                handle.write(json.dumps(record) + "\n")
+        except OSError as exc:
+            logger.warning("Could not write the decision log %s: %s", self.decision_log, exc)
 
     def _utilisation(self, nodes):
         """{"host:DEVICE": fraction of the time busy} from the models alive now."""
@@ -862,6 +911,7 @@ class UnifiedScheduler(Scheduler):
             return self.w_time * waits[c[2]] / t_ref + self.w_energy * c[4] / j_ref
 
         best = min(pool, key=lambda c: (cost(c), c[4], c[2]))
+        self._log_decision(role, candidates, pool, waits, t_ref, j_ref, cost, best)
         node_id, device, key, seconds, _, _ = best
         self._load[key] = self._load.get(key, 0.0) + self.fps * seconds
         self.save_best_score(node_id, cost(best), role)
@@ -870,8 +920,14 @@ class UnifiedScheduler(Scheduler):
     def best_nodes_det_class(self):
         nodes = self.find_nodes()
         self._load = self._utilisation(nodes)
+        self._sources = {"n_placed": len(active_placements()) if self.decision_log else None}
+        self._sources.update({key: "placed" for key in self._load})
         if self.state == "live":
-            self._load = self._live_utilisation(nodes, self._load)
+            placed = self._load
+            self._load = self._live_utilisation(nodes, placed)
+            for key, value in self._load.items():
+                if value != placed.get(key):
+                    self._sources[key] = "exporter"
         best_detection = self._best_node(nodes, "DETECTION")
         best_classification = self._best_node(nodes, "CLASSIFICATION")
         return best_detection, best_classification
