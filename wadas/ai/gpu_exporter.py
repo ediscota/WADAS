@@ -5,6 +5,12 @@
 # the GPU is idle and grows towards 100 as the GPU works harder. The "runtime active time" of
 # the device is deliberately not used: it only says whether the GPU is powered, so it reads the
 # same for an idle and for a saturated GPU.
+#
+# The frequency is only an estimate: it follows the governor, not the work. The exporter also
+# exposes `gpu_busy_percent`, the share of the time the GPU was not idle, from the idle residency
+# counter of the driver (the time spent in the lowest power state, as the busy time of the NPU):
+# busy = 100 * (1 - idle time / elapsed time). It counts every engine of the GPU, not only the
+# one that runs the models, and it is 0 when nothing runs.
 
 import argparse
 import logging
@@ -23,6 +29,9 @@ SAMPLES_PER_PERIOD = 10  # the frequency is sampled this many times per period a
 
 gpu_utilization_metric = Gauge(
     "gpu_utilization", "GPU load estimated from its actual frequency (0-100 %)", ["empty"]
+)
+gpu_busy_metric = Gauge(
+    "gpu_busy_percent", "Share of the time the GPU was not idle, from its idle residency", ["empty"]
 )
 
 
@@ -54,6 +63,43 @@ def find_frequency_source(render_node: Path) -> FrequencySource | None:
     return None
 
 
+@dataclass(frozen=True)
+class IdleSource:
+    driver: str
+    residency: Path  # cumulative time spent idle (lowest power state), milliseconds
+
+
+def find_idle_source(render_node: Path) -> IdleSource | None:
+    """Locate the idle residency counter of the GPU behind a DRM render node, or None."""
+    device = render_node / "device"
+
+    # i915: RC6 residency, in the gt0 subdirectory on recent kernels or in the card directory
+    # (power/) on older ones.
+    for card in sorted((device / "drm").glob("card*")):
+        for residency in (card / "gt/gt0/rc6_residency_ms", card / "power/rc6_residency_ms"):
+            if residency.exists():
+                return IdleSource("i915", residency)
+
+    # xe: idle residency of the render GT of tile 0
+    residency = device / "tile0/gt0/gtidle/idle_residency_ms"
+    if residency.exists():
+        return IdleSource("xe", residency)
+    return None
+
+
+def busy_percent(idle_before_ms, idle_after_ms, elapsed_s) -> float:
+    """Share of `elapsed_s` seconds the GPU was not idle, as 0-100, from two readings of its idle
+    residency. A counter that went backwards (reset) or no elapsed time reads as 0."""
+    if elapsed_s <= 0 or idle_after_ms < idle_before_ms:
+        return 0.0
+    idle_fraction = (idle_after_ms - idle_before_ms) / (elapsed_s * 1000.0)
+    return max(0.0, min(100.0, 100.0 * (1.0 - idle_fraction)))
+
+
+def read_ms(path: Path) -> int:
+    return int(path.read_text().strip())
+
+
 def read_mhz(path: Path) -> int:
     return int(path.read_text().strip())
 
@@ -79,18 +125,43 @@ def sample_utilization(
     return utilization_percent(readings, read_mhz(source.maximum))
 
 
+def sample_load(
+    source: FrequencySource,
+    idle: IdleSource | None,
+    sampling_period: float = DEFAULT_SAMPLING_PERIOD,
+    samples: int = SAMPLES_PER_PERIOD,
+) -> tuple[float, float | None]:
+    """(load from the frequency, share of the time busy) over one sampling period, taken together.
+    The second is None without an idle residency counter."""
+    start = time.monotonic()
+    idle_before = read_ms(idle.residency) if idle else None
+    utilization = sample_utilization(source, sampling_period, samples)
+    if idle is None:
+        return utilization, None
+    elapsed = time.monotonic() - start
+    return utilization, busy_percent(idle_before, read_ms(idle.residency), elapsed)
+
+
 def expose_metrics(
     source: FrequencySource,
     sampling_period: float = DEFAULT_SAMPLING_PERIOD,
     port: int = DEFAULT_PORT,
+    idle: IdleSource | None = None,
 ):
     """Start the HTTP server exposing the GPU load and loop forever."""
     start_http_server(port)
-    logger.info("GPU metrics exporter (%s) listening on port %d", source.driver, port)
+    logger.info(
+        "GPU metrics exporter (%s%s) listening on port %d",
+        source.driver,
+        ", with idle residency" if idle else "",
+        port,
+    )
     while True:
-        utilization = sample_utilization(source, sampling_period)
+        utilization, busy = sample_load(source, idle, sampling_period)
         gpu_utilization_metric.labels(empty="").set(utilization)
-        logger.debug("GPU load %.1f%%", utilization)
+        if busy is not None:
+            gpu_busy_metric.labels(empty="").set(busy)
+        logger.debug("GPU load %.1f%%, busy %s", utilization, busy)
 
 
 def main():
@@ -104,7 +175,10 @@ def main():
     source = find_frequency_source(Path(args.render_node))
     if source is None:
         parser.error(f"no GPU frequency counters found under {args.render_node}/device")
-    expose_metrics(source, args.sampling_period, args.port)
+    idle = find_idle_source(Path(args.render_node))
+    if idle is None:
+        logger.warning("No idle residency counter found: gpu_busy_percent will not be exposed")
+    expose_metrics(source, args.sampling_period, args.port, idle)
 
 
 if __name__ == "__main__":
