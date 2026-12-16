@@ -743,8 +743,20 @@ UNIFIED_DEVICES = {"DETECTION": ("NPU", "GPU"), "CLASSIFICATION": ("GPU",)}
 # on it (wadas.ai.placements); "live" reads its utilisation from the node exporters.
 UNIFIED_STATES = ("static", "live")
 
-# Utilisation exporters of the nodes: device -> (port, metric), a percentage 0-100.
-UNIFIED_EXPORTERS = {"NPU": (8000, "npu_utilization"), "GPU": (8002, "gpu_utilization")}
+# A model just placed takes a while to show in the exporters (they average over seconds and the
+# model has to start working). In the live state the load of a device is never taken below what
+# the models placed less than this many seconds ago are known to add (fps * s of the profile);
+# from this age on the reading is trusted alone.
+LIVE_WARMUP = 15.0
+
+# Utilisation exporters of the nodes: device -> (port, metrics), percentages 0-100; the first
+# metric that the node exposes is used. The GPU load is the time the GPU was busy (idle
+# residency) when the exporter has it, else the estimate from its frequency, which reads a third
+# of it or less (see wadas.ai.gpu_exporter).
+UNIFIED_EXPORTERS = {
+    "NPU": (8000, ("npu_utilization",)),
+    "GPU": (8002, ("gpu_busy_percent", "gpu_utilization")),
+}
 
 # If this environment variable names a file, the unified scheduler appends to it one JSON line per
 # model it places (see UnifiedScheduler._log_decision), to check what load it saw and chose from.
@@ -797,6 +809,7 @@ class UnifiedScheduler(Scheduler):
         weights=None,
         fps=1.0,
         state="static",
+        live_warmup=LIVE_WARMUP,
         decision_log=None,
         **kwargs,
     ):
@@ -814,6 +827,8 @@ class UnifiedScheduler(Scheduler):
         self.w_time, self.w_energy = weights
         self.profile = load_steady_profile(profile)
         self.fps = fps
+        self.live_warmup = live_warmup
+        self._recent = {}
         self._load = {}
         self.decision_log = decision_log or os.environ.get(DECISION_LOG_ENV)
         self._sources = {}
@@ -843,6 +858,7 @@ class UnifiedScheduler(Scheduler):
                     "s": c[3],
                     "J": c[4],
                     "u_seen": round(self._load.get(c[2], 0.0), 4),
+                    "u_recent": round(self._recent.get(c[2], 0.0), 4),
                     "u_after": round(c[5], 4),
                     "source": self._sources.get(c[2], "none"),
                     "in_pool": c[2] in pooled,
@@ -868,20 +884,38 @@ class UnifiedScheduler(Scheduler):
                 load[key] = load.get(key, 0.0) + self.fps * entry["s"]
         return load
 
+    def _recent_utilisation(self, nodes):
+        """{"host:DEVICE": fraction of the time busy} the models placed less than `live_warmup`
+        seconds ago will add: fps * s of the profile each. The exporters do not show them yet."""
+        hostnames = {node_id: info.get("hostname") for node_id, info in nodes.items()}
+        load = {}
+        for node_id, device, role in active_placements(self.live_warmup):
+            key = f"{hostnames.get(node_id)}:{device}"
+            if entry := self.profile.get(key, {}).get(role):
+                load[key] = load.get(key, 0.0) + self.fps * entry["s"]
+        return load
+
     def _live_utilisation(self, nodes, placed):
-        """{"host:DEVICE": fraction of the time busy} read from the exporters of the nodes now.
-        A device that cannot be read keeps its value in `placed`."""
+        """{"host:DEVICE": fraction of the time busy} read from the exporters of the nodes now, but
+        not less than what the models placed less than `live_warmup` seconds ago will add (they
+        do not show in the readings yet: without it a burst of streams would all see an idle
+        device). The maximum, not the sum: the reading already has part of those models, and
+        the two are in different units (time busy measured, fps * s of the profile), so adding
+        them would count a model twice. A device that cannot be read keeps its value in
+        `placed`."""
         load = dict(placed)
+        recent = self._recent = self._recent_utilisation(nodes)
         for info in nodes.values():
-            for device, (port, metric) in UNIFIED_EXPORTERS.items():
+            for device, (port, metrics) in UNIFIED_EXPORTERS.items():
                 if info["resources"].get(device, 0) <= 0:
                     continue
                 key = f"{info.get('hostname')}:{device}"
-                value = self.url_to_metric(f"http://{info['ip']}:{port}", {metric}).get(metric)
+                readings = self.url_to_metric(f"http://{info['ip']}:{port}", set(metrics))
+                value = next((readings[m] for m in metrics if m in readings), None)
                 if value is None:
-                    logger.warning("No %s reading from %s: using its placed models", metric, key)
+                    logger.warning("No %s reading from %s: using its placed models", metrics[0], key)
                     continue
-                load[key] = min(max(value / 100.0, 0.0), 1.0)
+                load[key] = min(max(value / 100.0, recent.get(key, 0.0), 0.0), 1.0)
         return load
 
     def _candidates(self, nodes, role):
@@ -920,6 +954,7 @@ class UnifiedScheduler(Scheduler):
     def best_nodes_det_class(self):
         nodes = self.find_nodes()
         self._load = self._utilisation(nodes)
+        self._recent = {}
         self._sources = {"n_placed": len(active_placements()) if self.decision_log else None}
         self._sources.update({key: "placed" for key in self._load})
         if self.state == "live":

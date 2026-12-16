@@ -13,10 +13,13 @@ placement and prints:
     what that decision expected after placing its model (u_after). If it is lower, the model just
     placed was not counted yet by the next decision: the load is stale. The share of such
     decisions is the figure to watch (0% is what a correct count gives);
-  * the same for the live load, reported separately: the exporters need seconds to show a model,
-    so some stale readings are expected, but a device that never moves is a problem.
+  * the check for the live load: it is never below what the models placed on the device in the
+    last --recent seconds (15, the live warm-up) are known to add, which is fps * s each, that
+    is u_after - u_seen of the decisions that chose it. This is what the live scheduler
+    promises (the maximum of the reading and of that sum); "short" counts the decisions that saw
+    less.
 
-Usage: python scripts/check_decisions.py RUN_DIR... [--burst 10]
+Usage: python scripts/check_decisions.py RUN_DIR... [--burst 10] [--recent 15]
 """
 
 import argparse
@@ -34,6 +37,23 @@ def load(path):
         return None
     records = [json.loads(line) for line in path.read_text(encoding="utf8").splitlines() if line]
     return sorted(records, key=lambda r: r["t"])
+
+
+def recent_check(records, window):
+    """(decisions short, decisions compared): a decision is short if the load it saw on a device
+    is less than what the models chosen on that device in the previous `window` seconds add."""
+    short, compared = 0, 0
+    chosen = []  # (time, key, what the model adds)
+    for record in records:
+        chosen = [c for c in chosen if record["t"] - c[0] <= window]
+        for cand in record["candidates"]:
+            owed = sum(add for _, key, add in chosen if key == cand["key"])
+            if owed > 0:
+                compared += 1
+                short += cand["u_seen"] + 1e-6 < owed
+        pick = next(c for c in record["candidates"] if c["key"] == record["chosen"])
+        chosen.append((record["t"], record["chosen"], pick["u_after"] - pick["u_seen"]))
+    return short, compared
 
 
 def check(records, burst):
@@ -69,7 +89,7 @@ def check(records, burst):
     return out
 
 
-def report(name, records, burst):
+def report(name, records, burst, recent=15.0):
     if not records:
         print(f"{name}: no decisions")
         return
@@ -86,6 +106,12 @@ def report(name, records, burst):
     )
     # Chosen, and seen again afterwards, with the load still the same: not updated. A device
     # chosen only by the last decisions has not been seen after its choice and is not reported.
+    short, compared = recent_check(records, recent)
+    share_short = 100.0 * short / compared if compared else 0.0
+    print(
+        f"  short of the recent models: {short}/{compared} ({share_short:.0f}%) of the devices "
+        f"saw less load than the models chosen on them in the last {recent:g} s add"
+    )
     frozen = []
     for key in r["chosen"]:
         first = next(i for i, rec in enumerate(records) if rec["chosen"] == key)
@@ -106,9 +132,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("paths", nargs="+", help="run folders or decisions.jsonl files")
     parser.add_argument("--burst", type=float, default=10.0, help="seconds that make a burst")
+    parser.add_argument("--recent", type=float, default=15.0, help="the live warm-up, seconds")
     args = parser.parse_args(argv)
     for path in args.paths:
-        report(Path(path).name, load(path), args.burst)
+        report(Path(path).name, load(path), args.burst, args.recent)
     return 0
 
 

@@ -19,15 +19,16 @@
 
 Every model actor gets a name that says what it is and where it runs:
 
-    wadas-model|<role>|<device>|<node id>|<random suffix>
+    wadas-model|<role>|<device>|<node id>|<creation time in ms, hex>-<random suffix>
 
 so that a scheduler can see, at any moment and from any process, the models placed on every
-node and device. Nothing has to be released: an actor that dies (its pipeline ended, or its
+node and device, and since when. Nothing has to be released: an actor that dies (its pipeline ended, or its
 process crashed) disappears from the list by itself, which a record with a time limit cannot do
 for pipelines that run for minutes or hours.
 """
 
 import logging
+import time
 import uuid
 
 logger = logging.getLogger(__name__)
@@ -38,8 +39,20 @@ SEPARATOR = "|"
 
 def actor_name(role, device, node_id):
     """Name of the actor of a model of `role` ("DETECTION", "CLASSIFICATION") on `device` of
-    the node `node_id`. The suffix keeps the names of several pipelines apart."""
-    return SEPARATOR.join((PREFIX, role, device, node_id, uuid.uuid4().hex[:8]))
+    the node `node_id`. The suffix says when it was made and keeps the names of several
+    pipelines apart."""
+    suffix = f"{int(time.time() * 1000):x}-{uuid.uuid4().hex[:8]}"
+    return SEPARATOR.join((PREFIX, role, device, node_id, suffix))
+
+
+def name_age(name, now=None):
+    """Seconds since the actor called `name` was named, or None if the name does not say."""
+    parts = name.split(SEPARATOR)
+    try:
+        made = int(parts[4].split("-")[0], 16) / 1000.0
+    except (IndexError, ValueError):
+        return None
+    return max((time.time() if now is None else now) - made, 0.0)
 
 
 def parse_actor_name(name):
@@ -50,8 +63,9 @@ def parse_actor_name(name):
     return {"role": parts[1], "device": parts[2], "node_id": parts[3]}
 
 
-def active_placements():
-    """[(node_id, device, role)] of the models alive now in the whole cluster.
+def active_placements(max_age=None):
+    """[(node_id, device, role)] of the models alive now in the whole cluster; with `max_age`
+    (seconds), only those named less than that long ago.
 
     On any failure it behaves as if there were none, and says so: a broken listing must not
     stop the scheduling."""
@@ -67,5 +81,7 @@ def active_placements():
     for entry in entries:
         name = entry["name"] if isinstance(entry, dict) else entry
         if parsed := parse_actor_name(name):
+            if max_age is not None and not ((age := name_age(name)) is not None and age < max_age):
+                continue
             placements.append((parsed["node_id"], parsed["device"], parsed["role"]))
     return placements
