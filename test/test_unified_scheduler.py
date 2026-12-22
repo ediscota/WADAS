@@ -1,14 +1,26 @@
+import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from wadas.ai.placements import actor_name, active_placements, name_age, parse_actor_name
+from wadas.ai.placements import (
+    active_placements,
+    actor_name,
+    name_age,
+    parse_actor_name,
+    placement_ages,
+)
 from wadas.ai.schedulers import (
+    DEFAULT_STEADY_PROFILE,
+    LIVE_DEVICE_SHARE,
+    LIVE_WINDOW,
     MAX_UTILISATION,
     UNIFIED_WEIGHTS,
     Scheduler,
     UnifiedScheduler,
     load_steady_profile,
+    occupancy,
 )
 
 # Seconds and joules per item, as in scripts/steady_profile_mdv6b_dfv14.json (rounded)
@@ -60,20 +72,27 @@ def exporters():
     EXPORTERS.clear()
 
 
-def make(use_case="MONITORING", placements=(), nodes=None, recent=(), **kwargs):
+def make(use_case="MONITORING", placements=(), nodes=None, ages=None, **kwargs):
     """A scheduler on a fake cluster with the models `placements` [(node, device, role)] alive,
-    of which `recent` (a subset, same form) were placed a moment ago."""
+    placed `ages` seconds ago (one per model; by default all long ago)."""
     scheduler = UnifiedScheduler(use_case=use_case, profile=PROFILE, **kwargs)
     scheduler.find_nodes = lambda: dict(NODES if nodes is None else nodes)
-
-
-    def listing(max_age=None):
-        return list(placements) if max_age is None else list(recent)
-
-    patcher = patch("wadas.ai.schedulers.active_placements", side_effect=listing)
-    patcher.start()
-    scheduler._patcher = patcher
+    ages = [3600.0] * len(placements) if ages is None else ages
+    aged = [(*model, age) for model, age in zip(placements, ages, strict=True)]
+    patch("wadas.ai.schedulers.active_placements", return_value=list(placements)).start()
+    patch("wadas.ai.schedulers.placement_ages", return_value=aged).start()
     return scheduler
+
+
+def reading(device, load):
+    """What the exporter of `device` shows, in percent, for a load in the units of the profile."""
+    return 100.0 * load * LIVE_DEVICE_SHARE[device]
+
+
+def live_load(scheduler):
+    """The load of every device as the live state sees it."""
+    nodes = scheduler.find_nodes()
+    return scheduler._live_utilisation(nodes, scheduler._utilisation(nodes))
 
 
 @pytest.fixture(autouse=True)
@@ -257,47 +276,11 @@ def test_static_state_ignores_the_exporters(exporters):
     assert where(detection) == ("wadas2", "NPU")
 
 
-def test_live_state_leaves_a_busy_device_to_the_next_stream(exporters):
-    exporters[("10.0.0.2", 8000)] = 90.0  # the NPU of wadas2 is 90 % busy, no model placed on it
-    detection, _ = make("ACTUATOR", state="live").best_nodes_det_class()
-    assert where(detection) == ("wadas1", "NPU")
-
-
-def test_live_utilisation_is_a_percentage_and_is_clamped(exporters):
-    exporters[("10.0.0.1", 8002)] = 250.0
-    exporters[("10.0.0.2", 8002)] = -5.0
-    scheduler = make("ACTUATOR", state="live")
-    live = scheduler._live_utilisation(dict(NODES), {})
-    assert live["wadas1:GPU"] == 1.0
-    assert live["wadas2:GPU"] == 0.0
-
-
-def test_live_state_reads_the_npu_only_where_there_is_one(exporters):
-    exporters[("10.0.0.3", 8000)] = 50.0  # wadas3 has no NPU: this reading must not be used
-    live = make("ACTUATOR", state="live")._live_utilisation(dict(NODES), {})
-    assert "wadas3:NPU" not in live
-
-
 def test_live_state_falls_back_to_the_placed_models_when_an_exporter_is_down(exporters):
     # Nothing can be read; 15 streams are placed on the NPU of wadas2: it still looks busy
     placements = [("id2", "NPU", "DETECTION")] * 15
     detection, _ = make("ACTUATOR", placements, state="live").best_nodes_det_class()
     assert where(detection) == ("wadas1", "NPU")
-
-
-def test_live_reading_replaces_the_count_of_the_placed_models(exporters):
-    # 15 streams are placed on the NPU of wadas2, but the device reads idle: live trusts it
-    exporters[("10.0.0.2", 8000)] = 0.0
-    placements = [("id2", "NPU", "DETECTION")] * 15
-    detection, _ = make("ACTUATOR", placements, state="live").best_nodes_det_class()
-    assert where(detection) == ("wadas2", "NPU")
-
-
-def test_live_state_counts_the_detection_for_the_classification(exporters):
-    exporters[("10.0.0.3", 8002)] = 10.0
-    scheduler = make("ACTUATOR", nodes={"id3": NODES["id3"]}, state="live")
-    scheduler.best_nodes_det_class()
-    assert scheduler._load["wadas3:GPU"] == pytest.approx(0.10 + 0.1292 + 0.1835)
 
 
 def read_log(path):
@@ -333,17 +316,6 @@ def test_decision_log_shows_the_detection_counted_for_the_classification(tmp_pat
         assert seen[key] > 0.0
 
 
-def test_decision_log_marks_the_load_read_from_the_exporters(tmp_path, exporters):
-    exporters[("10.0.0.1", 8000)] = 40.0
-    log = tmp_path / "decisions.jsonl"
-    scheduler = make("MONITORING", state="live", decision_log=str(log))
-    scheduler.best_nodes_det_class()
-    seen = {c["key"]: c for c in read_log(log)[0]["candidates"]}
-    assert seen["wadas1:NPU"]["source"] == "exporter"
-    assert seen["wadas1:NPU"]["u_seen"] == pytest.approx(0.4)
-    assert seen["wadas2:NPU"]["source"] == "none"  # no reading and no placed model
-
-
 def test_no_log_without_a_path(tmp_path, monkeypatch):
     monkeypatch.delenv("WADAS_DECISION_LOG", raising=False)
     scheduler = make("MONITORING")
@@ -358,62 +330,6 @@ def test_the_log_path_can_come_from_the_environment(tmp_path, monkeypatch):
     assert len(read_log(log)) == 2
 
 
-def test_live_state_counts_the_models_just_placed_which_the_exporters_do_not_show_yet(exporters):
-    # Three detections were placed on the NPU of wadas2 a moment ago: it still reads idle
-    exporters[("10.0.0.2", 8000)] = 0.0
-    recent = [("id2", "NPU", "DETECTION")] * 3
-    scheduler = make("ACTUATOR", recent, state="live", recent=recent)
-    live = scheduler._live_utilisation(dict(NODES), {})
-    assert live["wadas2:NPU"] == pytest.approx(3 * 0.0587)
-
-
-def test_live_load_is_the_maximum_of_the_reading_and_the_recent_models_not_their_sum(exporters):
-    recent = [("id2", "NPU", "DETECTION")]  # adds 0.0587
-    scheduler = make("ACTUATOR", recent, state="live", recent=recent)
-    exporters[("10.0.0.2", 8000)] = 30.0  # the reading is higher: it already has the model
-    assert scheduler._live_utilisation(dict(NODES), {})["wadas2:NPU"] == pytest.approx(0.30)
-    exporters[("10.0.0.2", 8000)] = 2.0  # lower than what the model adds: the model counts
-    assert scheduler._live_utilisation(dict(NODES), {})["wadas2:NPU"] == pytest.approx(0.0587)
-
-
-def test_the_live_load_never_exceeds_one(exporters):
-    exporters[("10.0.0.2", 8000)] = 100.0
-    recent = [("id2", "NPU", "DETECTION")] * 30
-    scheduler = make("ACTUATOR", recent, state="live", recent=recent)
-    assert scheduler._live_utilisation(dict(NODES), {})["wadas2:NPU"] == 1.0
-
-
-def test_live_state_trusts_the_reading_for_the_models_placed_long_ago(exporters):
-    exporters[("10.0.0.2", 8000)] = 5.0
-    old = [("id2", "NPU", "DETECTION")] * 10
-    scheduler = make("ACTUATOR", old, state="live")  # none of them is recent
-    assert scheduler._live_utilisation(dict(NODES), {})["wadas2:NPU"] == pytest.approx(0.05)
-
-
-def test_a_burst_of_streams_does_not_pile_on_one_device_in_the_live_state(exporters):
-    # Every device reads idle; each stream placed adds its load to the next decision's view
-    for host in ("10.0.0.1", "10.0.0.2"):
-        exporters[(host, 8000)] = 0.0
-    chosen, recent = [], []
-    for _ in range(20):
-        scheduler = make("ACTUATOR", list(recent), state="live", recent=list(recent))
-        detection, _ = scheduler.best_nodes_det_class()
-        chosen.append(where(detection))
-        recent.append((detection["id_node"], detection["device"], "DETECTION"))
-    assert len(set(chosen)) > 1
-
-
-def test_the_decision_log_records_what_the_recent_models_add(tmp_path, exporters):
-    exporters[("10.0.0.2", 8000)] = 0.0
-    log = tmp_path / "decisions.jsonl"
-    recent = [("id2", "NPU", "DETECTION")]
-    scheduler = make("MONITORING", recent, state="live", recent=recent, decision_log=str(log))
-    scheduler.best_nodes_det_class()
-    seen = {c["key"]: c for c in read_log(log)[0]["candidates"]}
-    assert seen["wadas2:NPU"]["u_recent"] == pytest.approx(0.0587)
-    assert seen["wadas1:NPU"]["u_recent"] == 0.0
-
-
 def test_name_age_reads_the_time_in_the_name():
     name = actor_name("DETECTION", "NPU", "abc")
     assert 0.0 <= name_age(name) < 2.0
@@ -421,31 +337,216 @@ def test_name_age_reads_the_time_in_the_name():
     assert name_age("wadas-model|DETECTION|NPU|abc|oldstyle") is None
 
 
-def test_active_placements_can_keep_only_the_recent_models():
-    import time
-
+def test_placement_ages_says_how_long_ago_each_model_was_placed():
     fresh = actor_name("DETECTION", "NPU", "n1")
     old = fresh.rsplit("|", 1)[0] + "|" + f"{int((time.time() - 60) * 1000):x}-deadbeef"
-    entries = [{"name": fresh, "namespace": "a"}, {"name": old, "namespace": "a"}]
+    entries = [fresh, old, "wadas-model|DETECTION|NPU|n1|oldstyle", "another-actor"]
     with patch("ray.util.list_named_actors", return_value=entries):
-        assert len(active_placements()) == 2
-        assert active_placements(max_age=15.0) == [("n1", "NPU", "DETECTION")]
+        ages = [age for *_, age in placement_ages()]
+        assert len(active_placements()) == 3
+    assert ages[0] == pytest.approx(0.0, abs=2.0)
+    assert ages[1] == pytest.approx(60.0, abs=2.0)
+    assert ages[2] is None
 
 
-
-def test_live_gpu_load_uses_the_busy_time_when_the_exporter_has_it(exporters):
-    exporters[("10.0.0.1", 8002)] = {"gpu_busy_percent": 40.0, "gpu_utilization": 10.0}
-    live = make("ACTUATOR", state="live")._live_utilisation(dict(NODES), {})
-    assert live["wadas1:GPU"] == pytest.approx(0.40)
+NPU_MODEL = ("id2", "NPU", "DETECTION")  # adds 0.0587 to the NPU of wadas2
 
 
-def test_live_gpu_load_falls_back_to_the_frequency_estimate(exporters):
-    exporters[("10.0.0.1", 8002)] = {"gpu_utilization": 10.0}  # an exporter without busy time
-    live = make("ACTUATOR", state="live")._live_utilisation(dict(NODES), {})
-    assert live["wadas1:GPU"] == pytest.approx(0.10)
+def test_live_reading_is_converted_to_the_units_of_the_profile(exporters):
+    # The device is busy for a third of what the profile says: that is ten models at full work
+    exporters[("10.0.0.2", 8000)] = reading("NPU", 10 * 0.0587)
+    scheduler = make("ACTUATOR", [NPU_MODEL] * 10, state="live")
+    assert live_load(scheduler)["wadas2:NPU"] == pytest.approx(10 * 0.0587)
 
 
-def test_live_gpu_without_either_metric_keeps_the_placed_models(exporters):
-    exporters[("10.0.0.1", 8002)] = {"something_else": 99.0}
-    live = make("ACTUATOR", state="live")._live_utilisation(dict(NODES), {"wadas1:GPU": 0.3})
-    assert live["wadas1:GPU"] == pytest.approx(0.3)
+def test_live_load_equals_the_static_one_when_the_models_work_as_in_the_profile(exporters):
+    placements = [NPU_MODEL] * 5 + [("id1", "NPU", "DETECTION")] * 4
+    placements += [("id1", "GPU", "CLASSIFICATION")] * 5
+    exporters[("10.0.0.2", 8000)] = reading("NPU", 5 * 0.0587)
+    exporters[("10.0.0.1", 8000)] = reading("NPU", 4 * 0.0619)
+    exporters[("10.0.0.1", 8002)] = reading("GPU", 5 * 0.118)
+    scheduler = make("MONITORING", placements, state="live")
+    static = scheduler._utilisation(dict(NODES))
+    live = live_load(scheduler)
+    assert {key: live[key] for key in static} == pytest.approx(static)
+
+
+def test_live_load_is_lower_when_the_cameras_see_few_animals(exporters):
+    exporters[("10.0.0.1", 8002)] = reading("GPU", 0.1)  # the classifications hardly ever run
+    scheduler = make("MONITORING", [("id1", "GPU", "CLASSIFICATION")] * 6, state="live")
+    assert live_load(scheduler)["wadas1:GPU"] == pytest.approx(0.1)
+
+
+def test_quiet_cameras_keep_the_classification_on_the_cheap_gpus(exporters):
+    placements = [("id1", "GPU", "CLASSIFICATION")] * 8 + [("id2", "GPU", "CLASSIFICATION")] * 7
+    exporters[("10.0.0.1", 8002)] = reading("GPU", 0.1)
+    exporters[("10.0.0.2", 8002)] = reading("GPU", 0.1)
+    _, static = make("MONITORING", placements).best_nodes_det_class()
+    _, live = make("MONITORING", placements, state="live").best_nodes_det_class()
+    assert where(static) == ("wadas3", "GPU")
+    assert where(live)[0] in ("wadas1", "wadas2")
+
+
+@pytest.mark.parametrize("percent", [100.0, 250.0])
+def test_live_load_never_goes_above_the_static_one(exporters, percent):
+    exporters[("10.0.0.2", 8000)] = percent
+    scheduler = make("ACTUATOR", [NPU_MODEL] * 3, state="live")
+    assert live_load(scheduler)["wadas2:NPU"] == pytest.approx(3 * 0.0587)
+
+
+def test_a_negative_reading_counts_as_idle(exporters):
+    exporters[("10.0.0.2", 8000)] = -5.0
+    assert live_load(make("ACTUATOR", [NPU_MODEL], state="live"))["wadas2:NPU"] == 0.0
+
+
+def test_live_state_counts_the_models_the_average_does_not_show_yet(exporters):
+    exporters[("10.0.0.2", 8000)] = 0.0
+    scheduler = make("ACTUATOR", [NPU_MODEL] * 3, ages=[0.0, 1.0, 2.0], state="live")
+    assert live_load(scheduler)["wadas2:NPU"] == pytest.approx(3 * 0.0587)
+
+
+def test_young_and_old_models_are_not_counted_twice(exporters):
+    # Four old models at full work, one placed half a window ago: half of it is in the average
+    exporters[("10.0.0.2", 8000)] = reading("NPU", 4.5 * 0.0587)
+    ages = [600.0] * 4 + [LIVE_WINDOW / 2]
+    scheduler = make("ACTUATOR", [NPU_MODEL] * 5, ages=ages, state="live")
+    assert live_load(scheduler)["wadas2:NPU"] == pytest.approx(5 * 0.0587)
+
+
+def test_the_load_does_not_jump_when_a_model_leaves_the_window(exporters):
+    seen = []
+    for age in (LIVE_WINDOW - 0.01, LIVE_WINDOW + 0.01):
+        exporters[("10.0.0.2", 8000)] = reading("NPU", 0.0587)
+        scheduler = make("ACTUATOR", [NPU_MODEL], ages=[age], state="live")
+        seen.append(live_load(scheduler)["wadas2:NPU"])
+    assert seen[0] == pytest.approx(seen[1], abs=1e-3)
+
+
+def test_a_model_of_unknown_age_is_taken_as_old(exporters):
+    exporters[("10.0.0.2", 8000)] = 0.0
+    scheduler = make("ACTUATOR", [NPU_MODEL], ages=[None], state="live")
+    assert live_load(scheduler)["wadas2:NPU"] == 0.0
+
+
+def test_the_device_share_can_be_set_for_one_device_only(exporters):
+    exporters[("10.0.0.2", 8000)] = 5.0
+    scheduler = make("ACTUATOR", [NPU_MODEL] * 5, state="live", live_device_share={"NPU": 0.5})
+    assert live_load(scheduler)["wadas2:NPU"] == pytest.approx(0.10)
+    assert scheduler.live_device_share["GPU"] == LIVE_DEVICE_SHARE["GPU"]
+
+
+def test_an_exporter_without_the_average_leaves_the_placed_models(exporters):
+    exporters[("10.0.0.2", 8000)] = {"npu_utilization": 0.0}  # the exporter before the average
+    scheduler = make("ACTUATOR", [NPU_MODEL] * 4, state="live")
+    assert live_load(scheduler)["wadas2:NPU"] == pytest.approx(4 * 0.0587)
+
+
+def test_live_state_reads_the_npu_only_where_there_is_one(exporters):
+    exporters[("10.0.0.3", 8000)] = 50.0  # wadas3 has no NPU: this reading must not be used
+    assert "wadas3:NPU" not in live_load(make("ACTUATOR", state="live"))
+
+
+def test_a_stream_every_20_s_spreads_the_detections_as_in_the_static_state(exporters):
+    """The case that failed on the cluster: 12 streams 20 s apart, each NPU showing the real work
+    of its models. The live state had put 10 detections of 12 on one NPU, the static one 7."""
+    seconds = {"id1": 0.0619, "id2": 0.0587}
+    counts = {}
+    for state in ("static", "live"):
+        placed = []  # (node, start)
+        for i in range(12):
+            now = 20.0 * i
+            for node, ip in (("id1", "10.0.0.1"), ("id2", "10.0.0.2")):
+                in_average = sum(min((now - t) / LIVE_WINDOW, 1.0) for n, t in placed if n == node)
+                exporters[(ip, 8000)] = reading("NPU", in_average * seconds[node])
+            models = [(node, "NPU", "DETECTION") for node, _ in placed]
+            scheduler = make("MONITORING", models, ages=[now - t for _, t in placed], state=state)
+            detection, _ = scheduler.best_nodes_det_class()
+            assert detection["device"] == "NPU"
+            placed.append((detection["id_node"], now))
+        counts[state] = sum(node == "id2" for node, _ in placed)
+    assert counts["live"] == counts["static"] == 7
+
+
+def test_the_decision_log_records_the_reading_and_the_young_models(tmp_path, exporters):
+    exporters[("10.0.0.2", 8000)] = reading("NPU", 0.0587)
+    log = tmp_path / "decisions.jsonl"
+    ages = [600.0, 0.0]
+    scheduler = make("MONITORING", [NPU_MODEL] * 2, ages=ages, state="live", decision_log=str(log))
+    scheduler.best_nodes_det_class()
+    seen = {c["key"]: c for c in read_log(log)[0]["candidates"]}
+    assert seen["wadas2:NPU"]["source"] == "exporter"
+    assert seen["wadas2:NPU"]["u_read"] == pytest.approx(0.0587, abs=1e-3)
+    assert seen["wadas2:NPU"]["u_recent"] == pytest.approx(0.0587)
+    assert seen["wadas2:NPU"]["u_seen"] == pytest.approx(2 * 0.0587)
+    assert seen["wadas1:NPU"]["source"] == "none"  # no reading and no placed model
+    assert seen["wadas1:NPU"]["u_read"] is None
+
+
+def with_entry(key, role, **changes):
+    """PROFILE with some fields of one entry changed."""
+    entry = {**PROFILE[key][role], **changes}
+    return {**PROFILE, key: {**PROFILE[key], role: entry}}
+
+
+def test_occupancy_is_the_time_per_item_unless_it_was_measured():
+    assert occupancy({"s": 0.1}) == 0.1
+    assert occupancy({"s": 0.1, "d": 0.25}) == 0.25
+
+
+def test_the_load_and_the_wait_use_the_occupancy(tmp_path):
+    log = tmp_path / "decisions.jsonl"
+    profile = with_entry("wadas3:GPU", "CLASSIFICATION", d=0.27)
+    placements = [("id3", "GPU", "CLASSIFICATION")] * 2
+    make("MONITORING", placements, decision_log=str(log))
+    scheduler = UnifiedScheduler(use_case="MONITORING", profile=profile, decision_log=str(log))
+    scheduler.find_nodes = lambda: dict(NODES)
+    scheduler.best_nodes_det_class()
+    seen = {c["key"]: c for c in read_log(log)[1]["candidates"]}["wadas3:GPU"]
+    assert seen["u_seen"] == pytest.approx(2 * 0.27)
+    assert seen["u_after"] == pytest.approx(3 * 0.27)
+    assert seen["wait"] == pytest.approx(0.1835 + 0.27 * 0.81 / 0.19, abs=1e-4)
+
+
+def test_the_wait_is_the_old_formula_when_the_occupancy_is_not_measured(tmp_path):
+    log = tmp_path / "decisions.jsonl"
+    placements = [("id1", "GPU", "CLASSIFICATION")] * 3
+    make("MONITORING", placements, decision_log=str(log)).best_nodes_det_class()
+    seen = {c["key"]: c for c in read_log(log)[1]["candidates"]}["wadas1:GPU"]
+    assert seen["wait"] == pytest.approx(0.118 / (1 - 4 * 0.118), abs=1e-4)
+
+
+def test_a_gpu_that_is_slower_than_it_seems_gets_fewer_models():
+    """wadas3 takes 0.27 s per frame, not the 0.18 s of a frame with one animal: the fourth
+    classification would overload it, which the time per item alone does not show."""
+    taken = {}
+    slow = with_entry("wadas3:GPU", "CLASSIFICATION", d=0.27)
+    for name, profile in (("s", PROFILE), ("d", slow)):
+        placements = [("id3", "GPU", "CLASSIFICATION")] * 3
+        make("ACTUATOR", placements)
+        scheduler = UnifiedScheduler(use_case="ACTUATOR", profile=profile)
+        scheduler.find_nodes = lambda: dict(NODES)
+        nodes = scheduler.find_nodes()
+        scheduler._load = scheduler._utilisation(nodes)
+        taken[name] = {c[2]: c[5] for c in scheduler._candidates(nodes, "CLASSIFICATION")}
+    assert taken["s"]["wadas3:GPU"] < MAX_UTILISATION < taken["d"]["wadas3:GPU"]
+
+
+def test_the_reading_is_converted_with_what_was_measured_on_that_device(exporters):
+    # The exporter of wadas3 reads 0.09 s per classification, a third of its occupancy
+    exporters[("10.0.0.3", 8002)] = 18.0  # that is two classifications per second
+    placements = [("id3", "GPU", "CLASSIFICATION")] * 3
+    make("MONITORING", placements)
+    profile = with_entry("wadas3:GPU", "CLASSIFICATION", d=0.27, r=0.09)
+    scheduler = UnifiedScheduler(use_case="MONITORING", profile=profile, state="live")
+    scheduler.find_nodes = lambda: dict(NODES)
+    assert live_load(scheduler)["wadas3:GPU"] == pytest.approx(2 * 0.27)
+
+
+@pytest.mark.parametrize(
+    "host, most", [("wadas1", 10), ("wadas2", 8), ("wadas3", 3), ("wadas4", 3), ("wadas5", 3)]
+)
+def test_the_default_profile_stops_where_each_gpu_was_seen_to_hold(host, most):
+    """The most classifications at 1 frame/s that each GPU sustained in the experiments."""
+    path = Path(__file__).resolve().parents[1] / DEFAULT_STEADY_PROFILE
+    busy = occupancy(load_steady_profile(path)[f"{host}:GPU"]["CLASSIFICATION"])
+    assert most * busy <= MAX_UTILISATION < (most + 1) * busy

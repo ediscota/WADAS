@@ -68,15 +68,18 @@ PER_TASK="{\"energy_profile\": \"$PROFILE\", \"pending_penalty\": 5}"
 MONSTEADY="{\"energy_profile\": \"$STEADY_ORIGINAL\", \"pending_penalty\": $PENALTY_J, \"npu_shared\": true}"
 ACTSTEADY="{\"latency_profile\": \"$STEADY_ORIGINAL\", \"pending_penalty\": $PENALTY_S, \"npu_shared\": true}"
 CRITSTEADY="{\"energy_profile\": \"$STEADY_ORIGINAL\", \"latency_profile\": \"$STEADY_ORIGINAL\", \"pending_penalty\": $PENALTY_S, \"npu_shared\": true}"
-UNIFIED='{"scheduler": "unified"}'
-UNIFIED_LIVE='{"scheduler": "unified", "state": "live"}'
+# Not the default profile of the unified scheduler, whose classification was corrected later: the
+# original schedulers must read the same figures (STEADY_ORIGINAL is this file in their format).
+UNIFIED_PROFILE="${UNIFIED_PROFILE:-scripts/steady_profile_mdv6b_dfv14.json}"
+UNIFIED="{\"scheduler\": \"unified\", \"profile\": \"$UNIFIED_PROFILE\"}"
+UNIFIED_LIVE="{\"scheduler\": \"unified\", \"state\": \"live\", \"profile\": \"$UNIFIED_PROFILE\"}"
 
 # Stop now, not after an hour of the series, if a profile cannot be loaded
 python -c "
 from wadas.ai.schedulers import (
-    DEFAULT_STEADY_PROFILE, load_energy_profile, load_latency_profile, load_steady_profile,
+    load_energy_profile, load_latency_profile, load_steady_profile,
 )
-steady = load_steady_profile(DEFAULT_STEADY_PROFILE)
+steady = load_steady_profile('$UNIFIED_PROFILE')
 energy = load_energy_profile('$STEADY_ORIGINAL')
 latency = load_latency_profile('$STEADY_ORIGINAL')
 print('steady profile:', len(steady), 'devices; original format:', len(energy) - 1, 'and',

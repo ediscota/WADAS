@@ -1,3 +1,4 @@
+from collections import deque
 from pathlib import Path
 from unittest.mock import patch
 
@@ -7,6 +8,7 @@ from wadas.ai import gpu_exporter
 from wadas.ai.gpu_exporter import (
     FrequencySource,
     IdleSource,
+    average_busy,
     busy_percent,
     find_frequency_source,
     find_idle_source,
@@ -153,3 +155,25 @@ def test_sample_load_without_an_idle_counter(render_node):
     source = FrequencySource("xe", freq / "act_freq", freq / "max_freq")
     with patch.object(gpu_exporter.time, "sleep"):
         assert sample_load(source, None, samples=2) == (10.0, None)
+
+
+def test_average_busy_covers_the_last_30_seconds_only():
+    readings = deque()
+    idle = 0
+    assert average_busy(readings, 0.0, idle) is None  # one reading is not enough
+    for second in range(1, 61):  # never idle for 30 s, then idle 3/4 of the time
+        idle += 0 if second <= 30 else 750
+        busy = average_busy(readings, float(second), idle)
+        if second == 30:
+            assert busy == pytest.approx(100.0)
+        if second == 45:
+            assert busy == pytest.approx(62.5)  # half of the window at 100, half at 25
+    assert busy == pytest.approx(25.0)
+    assert len(readings) <= 32
+
+
+def test_average_busy_starts_again_after_a_reset_of_the_counter():
+    readings = deque()
+    average_busy(readings, 0.0, 9000)
+    assert average_busy(readings, 1.0, 0) is None
+    assert average_busy(readings, 2.0, 500) == pytest.approx(50.0)

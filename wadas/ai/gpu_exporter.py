@@ -10,11 +10,14 @@
 # exposes `gpu_busy_percent`, the share of the time the GPU was not idle, from the idle residency
 # counter of the driver (the time spent in the lowest power state, as the busy time of the NPU):
 # busy = 100 * (1 - idle time / elapsed time). It counts every engine of the GPU, not only the
-# one that runs the models, and it is 0 when nothing runs.
+# one that runs the models, and it is 0 when nothing runs. Over one second it swings with the
+# content of the frames (the classification only runs when there is an animal), so the same share
+# is also exposed over the last 30 s, as `gpu_busy_percent_30s`.
 
 import argparse
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,12 +29,16 @@ DEFAULT_PORT = 8002
 DEFAULT_RENDER_NODE = "/sys/class/drm/renderD128"
 DEFAULT_SAMPLING_PERIOD = 1.0  # seconds
 SAMPLES_PER_PERIOD = 10  # the frequency is sampled this many times per period and averaged
+AVERAGE_WINDOW = 30.0  # seconds of the averaged metric (LIVE_WINDOW in wadas.ai.schedulers)
 
 gpu_utilization_metric = Gauge(
     "gpu_utilization", "GPU load estimated from its actual frequency (0-100 %)", ["empty"]
 )
 gpu_busy_metric = Gauge(
     "gpu_busy_percent", "Share of the time the GPU was not idle, from its idle residency", ["empty"]
+)
+gpu_busy_avg_metric = Gauge(
+    "gpu_busy_percent_30s", "Share of the last 30 s the GPU was not idle", ["empty"]
 )
 
 
@@ -96,6 +103,19 @@ def busy_percent(idle_before_ms, idle_after_ms, elapsed_s) -> float:
     return max(0.0, min(100.0, 100.0 * (1.0 - idle_fraction)))
 
 
+def average_busy(readings: deque, now: float, idle_ms: int) -> float | None:
+    """Share of the last AVERAGE_WINDOW seconds the GPU was not idle, as 0-100. `readings` holds
+    the past (time, idle residency) pairs and is updated with this one. None until there are two."""
+    if readings and idle_ms < readings[-1][1]:
+        readings.clear()  # the counter was reset
+    readings.append((now, idle_ms))
+    # The oldest pair kept is the last one at least a window old
+    while len(readings) > 2 and now - readings[1][0] >= AVERAGE_WINDOW:
+        readings.popleft()
+    elapsed = now - readings[0][0]
+    return busy_percent(readings[0][1], idle_ms, elapsed) if elapsed > 0 else None
+
+
 def read_ms(path: Path) -> int:
     return int(path.read_text().strip())
 
@@ -156,11 +176,15 @@ def expose_metrics(
         ", with idle residency" if idle else "",
         port,
     )
+    readings = deque()
     while True:
         utilization, busy = sample_load(source, idle, sampling_period)
         gpu_utilization_metric.labels(empty="").set(utilization)
         if busy is not None:
             gpu_busy_metric.labels(empty="").set(busy)
+            average = average_busy(readings, time.monotonic(), read_ms(idle.residency))
+            if average is not None:
+                gpu_busy_avg_metric.labels(empty="").set(average)
         logger.debug("GPU load %.1f%%, busy %s", utilization, busy)
 
 

@@ -14,12 +14,12 @@ placement and prints:
     placed was not counted yet by the next decision: the load is stale. The share of such
     decisions is the figure to watch (0% is what a correct count gives);
   * the check for the live load: it is never below what the models placed on the device in the
-    last --recent seconds (15, the live warm-up) are known to add, which is fps * s each, that
+    last --recent seconds (30, the live window) are known to add, which is fps * s each, that
     is u_after - u_seen of the decisions that chose it. This is what the live scheduler
-    promises (the maximum of the reading and of that sum); "short" counts the decisions that saw
+    promises (the young models are counted from the profile); "short" counts the decisions that saw
     less.
 
-Usage: python scripts/check_decisions.py RUN_DIR... [--burst 10] [--recent 15]
+Usage: python scripts/check_decisions.py RUN_DIR... [--burst 10] [--recent 30]
 """
 
 import argparse
@@ -89,7 +89,7 @@ def check(records, burst):
     return out
 
 
-def report(name, records, burst, recent=15.0):
+def report(name, records, burst, recent=30.0):
     if not records:
         print(f"{name}: no decisions")
         return
@@ -132,7 +132,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("paths", nargs="+", help="run folders or decisions.jsonl files")
     parser.add_argument("--burst", type=float, default=10.0, help="seconds that make a burst")
-    parser.add_argument("--recent", type=float, default=15.0, help="the live warm-up, seconds")
+    parser.add_argument("--recent", type=float, default=30.0, help="the live window, seconds")
     args = parser.parse_args(argv)
     for path in args.paths:
         report(Path(path).name, load(path), args.burst, args.recent)

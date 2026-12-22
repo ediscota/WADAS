@@ -22,9 +22,9 @@ Every model actor gets a name that says what it is and where it runs:
     wadas-model|<role>|<device>|<node id>|<creation time in ms, hex>-<random suffix>
 
 so that a scheduler can see, at any moment and from any process, the models placed on every
-node and device, and since when. Nothing has to be released: an actor that dies (its pipeline ended, or its
-process crashed) disappears from the list by itself, which a record with a time limit cannot do
-for pipelines that run for minutes or hours.
+node and device, and since when. Nothing has to be released: an actor that dies (its pipeline
+ended, or its process crashed) disappears from the list by itself, which a record with a time
+limit cannot do for pipelines that run for minutes or hours.
 """
 
 import logging
@@ -63,9 +63,9 @@ def parse_actor_name(name):
     return {"role": parts[1], "device": parts[2], "node_id": parts[3]}
 
 
-def active_placements(max_age=None):
-    """[(node_id, device, role)] of the models alive now in the whole cluster; with `max_age`
-    (seconds), only those named less than that long ago.
+def placement_ages():
+    """[(node_id, device, role, age)] of the models alive now in the whole cluster; the age is in
+    seconds since the model was placed, or None if its name does not say.
 
     On any failure it behaves as if there were none, and says so: a broken listing must not
     stop the scheduling."""
@@ -81,7 +81,10 @@ def active_placements(max_age=None):
     for entry in entries:
         name = entry["name"] if isinstance(entry, dict) else entry
         if parsed := parse_actor_name(name):
-            if max_age is not None and not ((age := name_age(name)) is not None and age < max_age):
-                continue
-            placements.append((parsed["node_id"], parsed["device"], parsed["role"]))
+            placements.append((parsed["node_id"], parsed["device"], parsed["role"], name_age(name)))
     return placements
+
+
+def active_placements():
+    """[(node_id, device, role)] of the models alive now in the whole cluster."""
+    return [(node_id, device, role) for node_id, device, role, _ in placement_ages()]

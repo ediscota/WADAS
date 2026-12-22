@@ -54,7 +54,7 @@ from dispatcher import run_dispatched  # noqa: E402
 from energy import energy_between, measure_idle_watts, read_energy  # noqa: E402
 from run_scenario import alive_node_names, git_commit, package_version  # noqa: E402
 
-DEFAULT_PROFILE = "scripts/steady_profile_mdv6b_dfv14.json"
+DEFAULT_PROFILE = "scripts/steady_profile_mdv6b_dfv14_v2.json"
 
 USE_CASES = ("MONITORING", "ACTUATOR", "CRITICAL")
 OUTPUT_DIRS = ("detection_output", "classification_output", "wadas_motion_detection", "video_frames")

@@ -30,7 +30,7 @@ import ray
 import requests
 
 from wadas.ai.pending_load import PendingLoad, read_pending, reserve
-from wadas.ai.placements import active_placements
+from wadas.ai.placements import active_placements, placement_ages
 
 logger = logging.getLogger(__name__)
 
@@ -728,9 +728,10 @@ UNIFIED_WEIGHTS = {
     "MONITORING": (0.3, 1.0),
 }
 
-# Steady-state profile used by the unified scheduler unless another is given (see
-# scripts/build_steady_profile.py).
-DEFAULT_STEADY_PROFILE = "scripts/steady_profile_mdv6b_dfv14.json"
+# Steady-state profile used by the unified scheduler unless another is given: the one made by
+# scripts/build_steady_profile.py (steady_profile_mdv6b_dfv14.json, used in the experiments up to
+# st10) with the classification corrected by what each GPU really sustains, see its "notes".
+DEFAULT_STEADY_PROFILE = "scripts/steady_profile_mdv6b_dfv14_v2.json"
 
 # A device used more than this fraction of the time is considered full: it is chosen only if no
 # other is left, and the wait is computed as if it were at this fraction.
@@ -740,27 +741,37 @@ MAX_UTILISATION = 0.95
 UNIFIED_DEVICES = {"DETECTION": ("NPU", "GPU"), "CLASSIFICATION": ("GPU",)}
 
 # Where the unified scheduler takes the load of a device from: "static" counts the models placed
-# on it (wadas.ai.placements); "live" reads its utilisation from the node exporters.
+# on it (wadas.ai.placements); "live" corrects that count with what the node exporters read, and
+# is experimental (see UnifiedScheduler).
 UNIFIED_STATES = ("static", "live")
 
-# A model just placed takes a while to show in the exporters (they average over seconds and the
-# model has to start working). In the live state the load of a device is never taken below what
-# the models placed less than this many seconds ago are known to add (fps * s of the profile);
-# from this age on the reading is trusted alone.
-LIVE_WARMUP = 15.0
+# The live state reads the load averaged over this many seconds (AVERAGE_WINDOW of the exporters):
+# over one second the GPU load swings with the content of the frames. A model placed less than
+# this long ago is not fully in the average yet, so it is counted from the profile.
+LIVE_WINDOW = 30.0
 
-# Utilisation exporters of the nodes: device -> (port, metrics), percentages 0-100; the first
-# metric that the node exposes is used. The GPU load is the time the GPU was busy (idle
-# residency) when the exporter has it, else the estimate from its frequency, which reads a third
-# of it or less (see wadas.ai.gpu_exporter).
-UNIFIED_EXPORTERS = {
-    "NPU": (8000, ("npu_utilization",)),
-    "GPU": (8002, ("gpu_busy_percent", "gpu_utilization")),
-}
+# Averaged utilisation metrics of the node exporters: device -> (port, metric), 0-100.
+LIVE_EXPORTERS = {"NPU": (8000, "npu_utilization_30s"), "GPU": (8002, "gpu_busy_percent_30s")}
+
+# The seconds per item of the profile include work the exporters do not see: they read this share
+# of fps * s, and are divided by it to be in the units of the profile. Used for the devices whose
+# profile does not say what the exporter reads per item (`r`). Measured on wadas1 and wadas2 with
+# 4 to 12 streams, for MDV6b and DFv1.4: to be measured again if the models or the profile change.
+# With fewer models on a device the share is larger (up to twice), which makes the converted load
+# too high: _live_utilisation limits it.
+LIVE_DEVICE_SHARE = {"NPU": 0.33, "GPU": 0.48}
 
 # If this environment variable names a file, the unified scheduler appends to it one JSON line per
 # model it places (see UnifiedScheduler._log_decision), to check what load it saw and chose from.
 DECISION_LOG_ENV = "WADAS_DECISION_LOG"
+
+
+def occupancy(entry):
+    """Seconds one item takes from the device, out of its profile entry: `d`, measured from how
+    many items per second the device sustains (scripts/run_capacity_profile.sh), or the time per
+    item `s` without it. They differ: `s` is the median time of an item alone on the device, with
+    the work done outside it and, for the classification, with a single animal in the frame."""
+    return entry.get("d") or entry["s"]
 
 
 def load_steady_profile(profile):
@@ -784,21 +795,27 @@ class UnifiedScheduler(Scheduler):
     candidates of the same role, which brings the two terms to the same scale.
 
     The wait grows with how busy the device is. A stream sends `fps` items per second, each
-    keeping the device busy for `s` seconds (the profile): the models already placed on it
-    (`wadas.ai.placements`, the actors alive now) use a fraction u = sum of fps * s of its time,
-    and an item takes s / (1 - u) to be done, as a queue gets longer when its server is
-    busier. A device above MAX_UTILISATION is chosen only if no other is left. The detection of
-    the stream is placed first and counted before the classification, which may share its GPU.
+    keeping the device busy for `d` seconds (see `occupancy`): the models already placed on it
+    (`wadas.ai.placements`, the actors alive now) use a fraction u = sum of fps * d of its time,
+    and an item takes s + d * u / (1 - u) to be done (s / (1 - u) if d = s): its own time and a
+    queue that gets longer when the device is busier. A device above MAX_UTILISATION is chosen
+    only if no other is left. The detection of the stream is placed first and counted before
+    the classification, which may share its GPU.
 
     It places the models of one pipeline, once, as the other schedulers do: for a pipeline that
     lives for minutes the load it adds is counted from the moment its models exist, and
     forgotten when they end, so nothing has to be released.
 
     `state` chooses where the load u of a device comes from, with the same policy and weights:
-    "static" (default) counts the models placed on it, as above; "live" reads the utilisation of
-    the device from the node exporters, which is what the device is doing right now but does not
-    show yet the models just placed (they take seconds to start working). A device whose
-    exporter cannot be read keeps the load of its placed models.
+    "static" (default) counts the models placed on it, as above, as if every frame were
+    classified; "live" lowers that count to what the node exporters show the models are really
+    doing, e.g. for cameras that see few animals. It never goes above the static load. A device
+    whose exporter cannot be read keeps the load of its placed models.
+
+    The live state is experimental. With 20 streams of cameras that see few animals it used less
+    energy than the static one at the same latency, but with animals in most frames it placed one
+    classification more than a GPU sustains, and the latency collapsed (runs c20_*): the GPU was
+    read as half busy, so the reading does not tell how close a device is to its limit.
     """
 
     def __init__(
@@ -809,7 +826,8 @@ class UnifiedScheduler(Scheduler):
         weights=None,
         fps=1.0,
         state="static",
-        live_warmup=LIVE_WARMUP,
+        live_window=LIVE_WINDOW,
+        live_device_share=None,
         decision_log=None,
         **kwargs,
     ):
@@ -827,8 +845,10 @@ class UnifiedScheduler(Scheduler):
         self.w_time, self.w_energy = weights
         self.profile = load_steady_profile(profile)
         self.fps = fps
-        self.live_warmup = live_warmup
+        self.live_window = live_window
+        self.live_device_share = {**LIVE_DEVICE_SHARE, **(live_device_share or {})}
         self._recent = {}
+        self._readings = {}
         self._load = {}
         self.decision_log = decision_log or os.environ.get(DECISION_LOG_ENV)
         self._sources = {}
@@ -859,6 +879,7 @@ class UnifiedScheduler(Scheduler):
                     "J": c[4],
                     "u_seen": round(self._load.get(c[2], 0.0), 4),
                     "u_recent": round(self._recent.get(c[2], 0.0), 4),
+                    "u_read": self._readings.get(c[2]),
                     "u_after": round(c[5], 4),
                     "source": self._sources.get(c[2], "none"),
                     "in_pool": c[2] in pooled,
@@ -881,45 +902,57 @@ class UnifiedScheduler(Scheduler):
         for node_id, device, role in active_placements():
             key = f"{hostnames.get(node_id)}:{device}"
             if entry := self.profile.get(key, {}).get(role):
-                load[key] = load.get(key, 0.0) + self.fps * entry["s"]
+                load[key] = load.get(key, 0.0) + self.fps * occupancy(entry)
         return load
 
-    def _recent_utilisation(self, nodes):
-        """{"host:DEVICE": fraction of the time busy} the models placed less than `live_warmup`
-        seconds ago will add: fps * s of the profile each. The exporters do not show them yet."""
-        hostnames = {node_id: info.get("hostname") for node_id, info in nodes.items()}
-        load = {}
-        for node_id, device, role in active_placements(self.live_warmup):
-            key = f"{hostnames.get(node_id)}:{device}"
-            if entry := self.profile.get(key, {}).get(role):
-                load[key] = load.get(key, 0.0) + self.fps * entry["s"]
-        return load
+    def _device_share(self, key, device):
+        """What the exporter of a device reads for each second of `occupancy`: from the profile,
+        if the seconds read per item (`r`) were measured there, else the default of its kind."""
+        shares = [e["r"] / occupancy(e) for e in self.profile.get(key, {}).values() if e.get("r")]
+        return max(shares) if shares else self.live_device_share[device]
 
     def _live_utilisation(self, nodes, placed):
-        """{"host:DEVICE": fraction of the time busy} read from the exporters of the nodes now, but
-        not less than what the models placed less than `live_warmup` seconds ago will add (they
-        do not show in the readings yet: without it a burst of streams would all see an idle
-        device). The maximum, not the sum: the reading already has part of those models, and
-        the two are in different units (time busy measured, fps * s of the profile), so adding
-        them would count a model twice. A device that cannot be read keeps its value in
-        `placed`."""
+        """{"host:DEVICE": fraction of the time busy}: the load `placed` of the models alive,
+        corrected with the average of the last `live_window` seconds read from the exporters.
+
+        A model younger than the window counts as in the profile, since the average does not have
+        all of it. What is left of the reading, once the part these models already have in it is
+        taken away, is the load of the older ones, never more than the profile gives them. So
+        the result is between the load of the young models and `placed`: a wrong reading cannot
+        make a device look busier than in the static state, nor hide a burst of new models."""
+        hostnames = {node_id: info.get("hostname") for node_id, info in nodes.items()}
+        young, young_in_average = {}, {}
+        for node_id, device, role, age in placement_ages():
+            key = f"{hostnames.get(node_id)}:{device}"
+            entry = self.profile.get(key, {}).get(role)
+            if entry and age is not None and age < self.live_window:
+                add = self.fps * occupancy(entry)
+                young[key] = young.get(key, 0.0) + add
+                seen = add * age / self.live_window
+                young_in_average[key] = young_in_average.get(key, 0.0) + seen
+        self._recent = young
+
         load = dict(placed)
-        recent = self._recent = self._recent_utilisation(nodes)
         for info in nodes.values():
-            for device, (port, metrics) in UNIFIED_EXPORTERS.items():
+            for device, (port, metric) in LIVE_EXPORTERS.items():
                 if info["resources"].get(device, 0) <= 0:
                     continue
                 key = f"{info.get('hostname')}:{device}"
-                readings = self.url_to_metric(f"http://{info['ip']}:{port}", set(metrics))
-                value = next((readings[m] for m in metrics if m in readings), None)
-                if value is None:
-                    logger.warning("No %s reading from %s: using its placed models", metrics[0], key)
+                reading = self.url_to_metric(f"http://{info['ip']}:{port}", {metric}).get(metric)
+                if reading is None:
+                    logger.warning("No %s reading from %s: using its placed models", metric, key)
                     continue
-                load[key] = min(max(value / 100.0, recent.get(key, 0.0), 0.0), 1.0)
+                read = max(reading, 0.0) / 100.0 / self._device_share(key, device)
+                self._readings[key] = round(read, 4)
+                self._sources[key] = "exporter"
+                new = min(young.get(key, 0.0), placed.get(key, 0.0))
+                old = placed.get(key, 0.0) - new
+                load[key] = new + min(max(read - young_in_average.get(key, 0.0), 0.0), old)
         return load
 
     def _candidates(self, nodes, role):
-        """[(node_id, device, key, seconds, joules, utilisation if the item is placed here)]"""
+        """[(node_id, device, key, seconds, joules, utilisation if the item is placed here,
+        occupancy)]"""
         candidates = []
         for node_id, info in nodes.items():
             for device in UNIFIED_DEVICES[role]:
@@ -928,8 +961,9 @@ class UnifiedScheduler(Scheduler):
                 key = f"{info.get('hostname')}:{device}"
                 if not (entry := self.profile.get(key, {}).get(role)):
                     continue
-                utilisation = self._load.get(key, 0.0) + self.fps * entry["s"]
-                candidates.append((node_id, device, key, entry["s"], entry["J"], utilisation))
+                busy = occupancy(entry)
+                utilisation = self._load.get(key, 0.0) + self.fps * busy
+                candidates.append((node_id, device, key, entry["s"], entry["J"], utilisation, busy))
         return candidates
 
     def _best_node(self, nodes, role):
@@ -937,7 +971,10 @@ class UnifiedScheduler(Scheduler):
         if not candidates:
             return {}
         pool = [c for c in candidates if c[5] <= MAX_UTILISATION] or candidates
-        waits = {c[2]: c[3] / (1.0 - min(c[5], MAX_UTILISATION)) for c in pool}
+        waits = {}
+        for _, _, key, seconds, _, utilisation, busy in pool:
+            u = min(utilisation, MAX_UTILISATION)
+            waits[key] = seconds + busy * u / (1.0 - u)
         t_ref = max(waits.values()) or 1.0
         j_ref = max(c[4] for c in pool) or 1.0
 
@@ -946,8 +983,8 @@ class UnifiedScheduler(Scheduler):
 
         best = min(pool, key=lambda c: (cost(c), c[4], c[2]))
         self._log_decision(role, candidates, pool, waits, t_ref, j_ref, cost, best)
-        node_id, device, key, seconds, _, _ = best
-        self._load[key] = self._load.get(key, 0.0) + self.fps * seconds
+        node_id, device, key, _, _, _, busy = best
+        self._load[key] = self._load.get(key, 0.0) + self.fps * busy
         self.save_best_score(node_id, cost(best), role)
         return {"id_node": node_id, "device": device}
 
@@ -955,14 +992,11 @@ class UnifiedScheduler(Scheduler):
         nodes = self.find_nodes()
         self._load = self._utilisation(nodes)
         self._recent = {}
+        self._readings = {}
         self._sources = {"n_placed": len(active_placements()) if self.decision_log else None}
         self._sources.update({key: "placed" for key in self._load})
         if self.state == "live":
-            placed = self._load
-            self._load = self._live_utilisation(nodes, placed)
-            for key, value in self._load.items():
-                if value != placed.get(key):
-                    self._sources[key] = "exporter"
+            self._load = self._live_utilisation(nodes, self._load)
         best_detection = self._best_node(nodes, "DETECTION")
         best_classification = self._best_node(nodes, "CLASSIFICATION")
         return best_detection, best_classification
